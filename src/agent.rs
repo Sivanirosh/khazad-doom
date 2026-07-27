@@ -1063,8 +1063,9 @@ pub(crate) fn prepare_pi_wrapper_artifacts(
             "result_schema_sha256": format!("{:x}", Sha256::digest(job.json_schema.as_bytes())),
             "atomic_json_writer": &atomic_json_writer,
             "env_keys": effective_env(&job.env).keys().cloned().collect::<Vec<_>>(),
+            "pi_event_journal_enabled": job.runtime.raw_output_spill,
             "pi_event_journal_max_bytes": job.runtime.pi_event_journal_max_bytes,
-            "pi_event_journal_compaction_version": 1,
+            "pi_event_journal_compaction_version": crate::pi_event_journal::PI_EVENT_JOURNAL_VERSION,
             "contract": "khazad-owned-herdr-pi-wrapper-v2",
         }),
     )?;
@@ -1375,29 +1376,38 @@ fn write_pi_wrapper_result_artifact(
 ) -> Result<()> {
     let stdout_bytes = fs::metadata(&artifacts.stdout_path).map_or(0, |metadata| metadata.len());
     let stderr_bytes = fs::metadata(&artifacts.stderr_path).map_or(0, |metadata| metadata.len());
-    let journal_stats = read_pi_wrapper_journal_stats(artifacts).unwrap_or_else(|| {
-        json!({
-            "schema_version": 1,
-            "compaction_version": 1,
-            "source_bytes": stdout_bytes,
-            "source_lines": stdout_lines,
-            "stored_bytes": stdout_bytes,
-            "stored_lines": stdout_lines,
-            "compacted_events": 0,
-            "storage_bytes_saved": 0,
-            "source_sha256": "",
-            "stored_sha256": "",
-            "output_limit_bytes": job.runtime.pi_event_journal_max_bytes,
-            "output_limit_exceeded": false,
+    let journal_stats = job.runtime.raw_output_spill.then(|| {
+        read_pi_wrapper_journal_stats(artifacts).unwrap_or_else(|| {
+            json!({
+                "schema_version": 1,
+                "compaction_version": 1,
+                "source_bytes": stdout_bytes,
+                "source_lines": stdout_lines,
+                "stored_bytes": stdout_bytes,
+                "stored_lines": stdout_lines,
+                "compacted_events": 0,
+                "storage_bytes_saved": 0,
+                "source_sha256": "",
+                "stored_sha256": "",
+                "output_limit_bytes": job.runtime.pi_event_journal_max_bytes,
+                "output_limit_exceeded": false,
+            })
         })
     });
-    let stdout_source_bytes = journal_stats["source_bytes"]
-        .as_u64()
+    let stdout_source_bytes = journal_stats
+        .as_ref()
+        .and_then(|stats| stats["source_bytes"].as_u64())
         .unwrap_or(stdout_bytes);
-    let stdout_source_lines = journal_stats["source_lines"]
-        .as_u64()
+    let stdout_source_lines = journal_stats
+        .as_ref()
+        .and_then(|stats| stats["source_lines"].as_u64())
         .and_then(|value| usize::try_from(value).ok())
         .unwrap_or(stdout_lines);
+    let capture = if job.runtime.raw_output_spill {
+        "bounded_tail_with_canonical_pi_event_journal_v1"
+    } else {
+        "wrapper_stdout_transport_without_canonical_pi_event_journal"
+    };
     artifact::write_json(
         &artifacts.result_path,
         &json!({
@@ -1408,7 +1418,8 @@ fn write_pi_wrapper_result_artifact(
             "result_contract_sha256": format!("{:x}", Sha256::digest(job.json_schema.as_bytes())),
             "output_capture": {
                 "schema_version": 2,
-                "capture": "bounded_tail_with_canonical_pi_event_journal_v1",
+                "capture": capture,
+                "pi_event_journal_enabled": job.runtime.raw_output_spill,
                 "total_bytes": stdout_bytes.saturating_add(stderr_bytes),
                 "source_total_bytes": stdout_source_bytes.saturating_add(stderr_bytes),
                 "stdout_bytes": stdout_bytes,
@@ -1450,6 +1461,36 @@ pub(crate) fn recover_pi_wrapper_result_artifact(
     // byte totals and authoritative parsed output remain preserved.
     write_pi_wrapper_result_artifact(job, artifacts, &data, 0, 0)?;
     Ok(Some(data))
+}
+
+#[allow(dead_code)] // Consumed by the manager's restart-replay follow-up.
+pub(crate) fn recover_pi_wrapper_terminal_runner_error(
+    job: &Job,
+    artifacts: &PiWrapperArtifacts,
+) -> Result<Option<RunnerError>> {
+    if artifacts.result_path.exists() {
+        return Ok(None);
+    }
+    let Some(status) = read_wrapper_status(&artifacts.status_path)? else {
+        return Ok(None);
+    };
+    if status.state != "finished" {
+        return Ok(None);
+    }
+    let Some(exit_code) = read_wrapper_exit_code(artifacts)? else {
+        return Ok(None);
+    };
+    if exit_code == 0 {
+        return Ok(None);
+    }
+    let error = match parse_pi_artifact_result(job, artifacts, exit_code, status.pid) {
+        Ok(_) => bail!("a nonzero wrapper exit unexpectedly produced a successful result"),
+        Err(error) => error,
+    };
+    error
+        .downcast::<RunnerError>()
+        .map(Some)
+        .map_err(|error| error.context("terminal wrapper failure was not a RunnerError"))
 }
 
 pub(crate) fn parse_pi_wrapper_result_artifact(
@@ -1503,10 +1544,17 @@ fn read_pi_wrapper_journal_stats(artifacts: &PiWrapperArtifacts) -> Option<Value
     artifact::read_json(artifacts.stdout_path.with_extension("journal.json")).ok()
 }
 
-fn pi_wrapper_output_limit_exceeded(artifacts: &PiWrapperArtifacts) -> bool {
-    read_pi_wrapper_journal_stats(artifacts)
-        .and_then(|stats| stats["output_limit_exceeded"].as_bool())
-        .unwrap_or(false)
+fn pi_wrapper_output_limit_exceeded(job: &Job, artifacts: &PiWrapperArtifacts) -> bool {
+    if !job.runtime.raw_output_spill {
+        return false;
+    }
+    read_pi_wrapper_journal_stats(artifacts).is_some_and(|stats| {
+        stats["schema_version"].as_u64() == Some(1)
+            && stats["compaction_version"].as_u64()
+                == Some(crate::pi_event_journal::PI_EVENT_JOURNAL_VERSION)
+            && stats["output_limit_bytes"].as_u64() == Some(job.runtime.pi_event_journal_max_bytes)
+            && stats["output_limit_exceeded"].as_bool() == Some(true)
+    })
 }
 
 fn parse_pi_artifact_result(
@@ -1539,7 +1587,7 @@ fn parse_pi_artifact_result(
         } else {
             format!("pi exited with {status}: {msg}")
         };
-        let failure_kind = if pi_wrapper_output_limit_exceeded(artifacts) {
+        let failure_kind = if pi_wrapper_output_limit_exceeded(job, artifacts) {
             WORKER_OUTPUT_LIMIT_FAILURE_KIND
         } else {
             ""
@@ -1741,6 +1789,7 @@ if [ "$code" -ne 0 ]; then
 fi
 : > "$STDOUT"
 : > "$STDERR"
+rm -f "$STDOUT.relay.fifo" "$STDOUT.relay.failed"
 if ! command -v setsid >/dev/null 2>&1; then
   write_json "$STATUS" '{{"state":"handoff_failed","exit_code":127,"error":"setsid unavailable"}}' || exit 125
   exit 127
@@ -1757,7 +1806,9 @@ setsid /bin/sh -c '
   fifo=$5
   prompt=$6
   termination_grace=$7
-  shift 7
+  journal_enabled=$8
+  relay_failure=$9
+  shift 9
   pid=$$
   if ! printf "{{\"state\":\"launched\",\"pid\":%s}}\\n" "$pid" | "$writer" "$writer_arg" "$status"; then
     exit 125
@@ -1765,35 +1816,35 @@ setsid /bin/sh -c '
   trap '\''rm -f "$fifo"'\'' EXIT
   rm -f "$fifo"
   mkfifo "$fifo" || exit 125
-  "$relay" "$relay_arg" "$relay_max" "$relay_stats" < "$fifo" &
+  if [ "$journal_enabled" -eq 1 ]; then
+    "$relay" "$relay_arg" "$relay_max" "$relay_stats" < "$fifo" &
+  else
+    /bin/cat < "$fifo" &
+  fi
   relay_pid=$!
   "$@" < "$prompt" > "$fifo" &
   command_pid=$!
   wait "$relay_pid"
   relay_code=$?
-  killer_pid=
   if [ "$relay_code" -ne 0 ]; then
-    kill -TERM "$command_pid" 2>/dev/null || true
-    (
-      sleep "$termination_grace"
-      kill -KILL "$command_pid" 2>/dev/null || true
-    ) &
-    killer_pid=$!
-  fi
-  wait "$command_pid"
-  command_code=$?
-  if [ -n "$killer_pid" ]; then
-    kill "$killer_pid" 2>/dev/null || true
-    wait "$killer_pid" 2>/dev/null || true
-  fi
-  if [ "$relay_code" -ne 0 ]; then
+    # Exit this group leader promptly and let the outer wrapper, which is not a
+    # member of the setsid group, supervise the complete group through exactly
+    # one TERM/KILL grace window.
+    printf '%s\n' "$relay_code" > "$relay_failure"
     exit "$relay_code"
   fi
-  exit "$command_code"
-' sh "$STATUS" "$ATOMIC_JSON_WRITER" {atomic_json_writer_arg} "$ATOMIC_JSON_WRITER" {pi_event_relay_arg} {pi_event_journal_max_bytes} "$STDOUT_JOURNAL" "$STDOUT.relay.fifo" "$PROMPT" {termination_grace_seconds} env -i /bin/sh -c '. "$1"; shift; exec "$@"' sh "$ENV_FILE" {command} > "$STDOUT" 2> "$STDERR" &
+  wait "$command_pid"
+  exit $?
+' sh "$STATUS" "$ATOMIC_JSON_WRITER" {atomic_json_writer_arg} "$ATOMIC_JSON_WRITER" {pi_event_relay_arg} {pi_event_journal_max_bytes} "$STDOUT_JOURNAL" "$STDOUT.relay.fifo" "$PROMPT" {termination_grace_seconds} {pi_event_journal_enabled} "$STDOUT.relay.failed" env -i /bin/sh -c '. "$1"; shift; exec "$@"' sh "$ENV_FILE" {command} > "$STDOUT" 2> "$STDERR" &
 pid=$!
 wait "$pid"
 code=$?
+if [ -f "$STDOUT.relay.failed" ]; then
+  kill -TERM "-$pid" 2>/dev/null || true
+  sleep {termination_grace_seconds}
+  kill -KILL "-$pid" 2>/dev/null || true
+fi
+rm -f "$STDOUT.relay.fifo" "$STDOUT.relay.failed"
 if ! /bin/grep -q '"state"[[:space:]]*:[[:space:]]*"launched"' "$STATUS"; then
   write_json "$STATUS" "{{\"state\":\"handoff_failed\",\"exit_code\":$code}}" || exit 125
   exit "$code"
@@ -1820,6 +1871,7 @@ exit "$code"
         pi_event_relay_arg = crate::pi_event_journal::PI_EVENT_RELAY_ARG,
         pi_event_journal_max_bytes = job.runtime.pi_event_journal_max_bytes,
         termination_grace_seconds = job.termination_grace_seconds,
+        pi_event_journal_enabled = usize::from(job.runtime.raw_output_spill),
         command = command,
     )
 }
@@ -2332,7 +2384,12 @@ mod tests {
         artifact::write_json(&artifacts.exit_path, &json!({"exit_code": 120})).unwrap();
         artifact::write_json(
             artifacts.stdout_path.with_extension("journal.json"),
-            &json!({"output_limit_exceeded": true}),
+            &json!({
+                "schema_version": 1,
+                "compaction_version": crate::pi_event_journal::PI_EVENT_JOURNAL_VERSION,
+                "output_limit_bytes": RuntimeConfig::default().pi_event_journal_max_bytes,
+                "output_limit_exceeded": true
+            }),
         )
         .unwrap();
         let job = Job {
@@ -2346,6 +2403,30 @@ mod tests {
             raw_output_stem: None,
         };
 
+        artifact::write_json(
+            &artifacts.status_path,
+            &json!({"state": "launched", "pid": 123}),
+        )
+        .unwrap();
+        assert!(
+            super::recover_pi_wrapper_terminal_runner_error(&job, &artifacts)
+                .unwrap()
+                .is_none(),
+            "EXIT without final finished STATUS is still a publication window"
+        );
+        artifact::write_json(
+            &artifacts.status_path,
+            &json!({"state": "finished", "pid": 123, "exit_code": 120}),
+        )
+        .unwrap();
+        let recovered = super::recover_pi_wrapper_terminal_runner_error(&job, &artifacts)
+            .unwrap()
+            .expect("finished wrapper overflow must replay");
+        assert_eq!(
+            recovered.failure_kind(),
+            crate::pi_event_journal::WORKER_OUTPUT_LIMIT_FAILURE_KIND
+        );
+
         let error = super::parse_pi_artifact_result(&job, &artifacts, 120, None).unwrap_err();
         let runner_error = error.downcast_ref::<RunnerError>().unwrap();
         assert_eq!(
@@ -2353,14 +2434,85 @@ mod tests {
             crate::pi_event_journal::WORKER_OUTPUT_LIMIT_FAILURE_KIND
         );
 
-        artifact::write_json(
+        for untrusted in [
+            json!({"output_limit_exceeded": true}),
+            json!({
+                "schema_version": 2,
+                "compaction_version": crate::pi_event_journal::PI_EVENT_JOURNAL_VERSION,
+                "output_limit_bytes": job.runtime.pi_event_journal_max_bytes,
+                "output_limit_exceeded": true
+            }),
+            json!({
+                "schema_version": 1,
+                "compaction_version": crate::pi_event_journal::PI_EVENT_JOURNAL_VERSION + 1,
+                "output_limit_bytes": job.runtime.pi_event_journal_max_bytes,
+                "output_limit_exceeded": true
+            }),
+            json!({
+                "schema_version": 1,
+                "compaction_version": crate::pi_event_journal::PI_EVENT_JOURNAL_VERSION,
+                "output_limit_bytes": job.runtime.pi_event_journal_max_bytes + 1,
+                "output_limit_exceeded": true
+            }),
+            json!({
+                "schema_version": 1,
+                "compaction_version": crate::pi_event_journal::PI_EVENT_JOURNAL_VERSION,
+                "output_limit_bytes": job.runtime.pi_event_journal_max_bytes,
+                "output_limit_exceeded": false
+            }),
+        ] {
+            artifact::write_json(
+                artifacts.stdout_path.with_extension("journal.json"),
+                &untrusted,
+            )
+            .unwrap();
+            let untyped = super::parse_pi_artifact_result(&job, &artifacts, 120, None).unwrap_err();
+            assert_eq!(
+                untyped
+                    .downcast_ref::<RunnerError>()
+                    .unwrap()
+                    .failure_kind(),
+                ""
+            );
+        }
+
+        fs::write(
             artifacts.stdout_path.with_extension("journal.json"),
-            &json!({"output_limit_exceeded": false}),
+            "{malformed-json",
         )
         .unwrap();
-        let forged = super::parse_pi_artifact_result(&job, &artifacts, 120, None).unwrap_err();
+        let untyped = super::parse_pi_artifact_result(&job, &artifacts, 120, None).unwrap_err();
         assert_eq!(
-            forged.downcast_ref::<RunnerError>().unwrap().failure_kind(),
+            untyped
+                .downcast_ref::<RunnerError>()
+                .unwrap()
+                .failure_kind(),
+            ""
+        );
+        let recovered = super::recover_pi_wrapper_terminal_runner_error(&job, &artifacts)
+            .unwrap()
+            .expect("finished malformed sidecar failure must still replay generically");
+        assert_eq!(recovered.failure_kind(), "");
+
+        artifact::write_json(
+            artifacts.stdout_path.with_extension("journal.json"),
+            &json!({
+                "schema_version": 1,
+                "compaction_version": crate::pi_event_journal::PI_EVENT_JOURNAL_VERSION,
+                "output_limit_bytes": job.runtime.pi_event_journal_max_bytes,
+                "output_limit_exceeded": true
+            }),
+        )
+        .unwrap();
+        let mut spill_disabled = job.clone();
+        spill_disabled.runtime.raw_output_spill = false;
+        let untyped =
+            super::parse_pi_artifact_result(&spill_disabled, &artifacts, 120, None).unwrap_err();
+        assert_eq!(
+            untyped
+                .downcast_ref::<RunnerError>()
+                .unwrap()
+                .failure_kind(),
             ""
         );
     }
@@ -2976,6 +3128,96 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn wrapper_with_raw_spill_disabled_bypasses_the_journal_ceiling() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("fake-pi-large-result");
+        let output = json!({"status": "complete", "summary": "x".repeat(4096)});
+        let event = json!({
+            "type": "agent_end",
+            "messages": [{
+                "role": "assistant",
+                "content": [{"type": "text", "text": output.to_string()}]
+            }]
+        });
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' {}\n",
+                super::shell_quote(&event.to_string())
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&script, permissions).unwrap();
+
+        let store = artifact::Store::new(temp.path());
+        let artifacts = store
+            .pi_wrapper_artifacts_for_output_path(&temp.path().join("worker.json"))
+            .unwrap();
+        let spec = PiCommandSpec {
+            bin: script.to_string_lossy().into_owned(),
+            args: Vec::new(),
+        };
+        let job = Job {
+            kind: "worker".to_string(),
+            prompt: String::new(),
+            cwd: temp.path().to_path_buf(),
+            json_schema: "{}".to_string(),
+            env: BTreeMap::new(),
+            termination_grace_seconds: 0,
+            runtime: RuntimeConfig {
+                raw_output_spill: false,
+                pi_event_journal_max_bytes: 64,
+                ..RuntimeConfig::default()
+            },
+            raw_output_stem: None,
+        };
+        let test_binary = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap()
+            .join("khazad-doom");
+        fs::write(&artifacts.prompt_path, "").unwrap();
+        fs::write(&artifacts.env_path, super::env_file_text(&job.env)).unwrap();
+        fs::write(
+            &artifacts.wrapper_path,
+            super::wrapper_script(&spec, &job, &artifacts, &test_binary),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&artifacts.wrapper_path).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&artifacts.wrapper_path, permissions).unwrap();
+
+        let status = std::process::Command::new("/bin/sh")
+            .arg(&artifacts.wrapper_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "spill-disabled wrapper exited {status}");
+        assert!(
+            !artifacts
+                .stdout_path
+                .with_extension("journal.json")
+                .exists()
+        );
+        let recovered = super::recover_pi_wrapper_result_artifact(&job, &artifacts)
+            .unwrap()
+            .expect("spill-disabled wrapper result must remain recoverable");
+        assert_eq!(recovered.output.unwrap(), output);
+        let result: serde_json::Value = artifact::read_json(&artifacts.result_path).unwrap();
+        assert_eq!(
+            result["output_capture"]["capture"],
+            "wrapper_stdout_transport_without_canonical_pi_event_journal"
+        );
+        assert_eq!(result["output_capture"]["pi_event_journal_enabled"], false);
+        assert!(result["output_capture"]["pi_event_journal"].is_null());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn wrapper_relay_limit_kills_a_term_ignoring_pi_without_hanging() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -2985,10 +3227,12 @@ mod tests {
             "type": "message_end",
             "message": {"content": "x".repeat(4096)}
         });
+        let descendant_pid_path = temp.path().join("descendant.pid");
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\ntrap '' TERM\nprintf '%s\\n' {}\nsleep 30\n",
+                "#!/bin/sh\n(trap '' TERM; sleep 30) &\ndescendant=$!\nprintf '%s\\n' \"$descendant\" > {}\ntrap '' TERM\nprintf '%s\\n' {}\nwait\n",
+                super::shell_quote_path(&descendant_pid_path),
                 super::shell_quote(&event.to_string())
             ),
         )
@@ -3010,7 +3254,7 @@ mod tests {
             cwd: temp.path().to_path_buf(),
             json_schema: String::new(),
             env: BTreeMap::new(),
-            termination_grace_seconds: 0,
+            termination_grace_seconds: 2,
             runtime: RuntimeConfig {
                 pi_event_journal_max_bytes: 256,
                 ..RuntimeConfig::default()
@@ -3035,15 +3279,34 @@ mod tests {
         fs::set_permissions(&artifacts.wrapper_path, permissions).unwrap();
 
         let started = Instant::now();
-        let status = std::process::Command::new(&artifacts.wrapper_path)
+        let status = std::process::Command::new("/bin/sh")
+            .arg(&artifacts.wrapper_path)
             .status()
             .unwrap();
-        assert_eq!(status.code(), Some(120));
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!status.success(), "overflow wrapper unexpectedly succeeded");
+        assert!(
+            started.elapsed() < Duration::from_millis(3500),
+            "overflow cleanup exceeded one configured grace: {:?}",
+            started.elapsed()
+        );
         let stats: serde_json::Value =
             artifact::read_json(artifacts.stdout_path.with_extension("journal.json")).unwrap();
         assert_eq!(stats["output_limit_exceeded"], true);
         assert_eq!(stats["source_lines"], 1);
+        let wrapper_status: serde_json::Value =
+            artifact::read_json(&artifacts.status_path).unwrap();
+        let pgid = wrapper_status["pid"].as_u64().unwrap() as u32;
+        assert!(
+            !crate::workflow::shell::supervised_process_group_exists(pgid),
+            "wrapper left its TERM-ignoring descendant group alive"
+        );
+        let recovered = super::recover_pi_wrapper_terminal_runner_error(&job, &artifacts)
+            .unwrap()
+            .expect("finished overflow must reconstruct a runner error");
+        assert_eq!(
+            recovered.failure_kind(),
+            crate::pi_event_journal::WORKER_OUTPUT_LIMIT_FAILURE_KIND
+        );
     }
 
     #[cfg(unix)]

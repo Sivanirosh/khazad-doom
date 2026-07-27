@@ -106,11 +106,6 @@ impl<W: Write> PiEventJournalWriter<W> {
     }
 
     fn extend_pending(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let line_bytes = self.pending.len().saturating_add(bytes.len()) as u64;
-        if line_bytes > self.max_bytes {
-            self.output_limit_exceeded = true;
-            return Err(output_limit_error(self.max_bytes));
-        }
         self.pending.extend_from_slice(bytes);
         Ok(())
     }
@@ -240,6 +235,100 @@ mod tests {
         let terminal_line = lines.lines().nth(100).unwrap();
         assert_eq!(terminal_line, terminal.to_string());
         assert_eq!(lines.lines().nth(101).unwrap(), "{not-json}");
+    }
+
+    #[test]
+    fn disk_budget_allows_compacted_source_volume_and_preserves_exact_evidence() {
+        let update = json!({
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "text_delta",
+                "delta": "x",
+                "partial": {"content": "x".repeat(4096)}
+            },
+            "message": {"content": "x".repeat(4096)}
+        });
+        let unknown = json!({"type": "future_event", "opaque": [1, 2, 3]});
+        let terminal = json!({"type": "message_end", "message": {"content": "done"}});
+        let mut source = Vec::new();
+        for _ in 0..10 {
+            writeln!(source, "{update}").unwrap();
+        }
+        writeln!(source, "{unknown}").unwrap();
+        source.extend_from_slice(terminal.to_string().as_bytes());
+
+        let terminated_lines = source.iter().filter(|byte| **byte == b'\n').count();
+        let mut expected = Vec::new();
+        for (index, source_line) in source.split(|byte| *byte == b'\n').enumerate() {
+            let stored = pi_contract::canonical_event_journal_line(source_line)
+                .unwrap_or_else(|| source_line.to_vec());
+            expected.extend_from_slice(&stored);
+            if index < terminated_lines {
+                expected.push(b'\n');
+            }
+        }
+        let budget = 16 * 1024;
+        assert!(source.len() > budget);
+        assert!(expected.len() <= budget);
+
+        let mut stored = Vec::new();
+        let stats = relay(source.as_slice(), &mut stored, budget as u64).unwrap();
+        assert_eq!(stored, expected);
+        assert_eq!(stats.source_bytes, source.len() as u64);
+        assert_eq!(stats.source_lines, 12);
+        assert_eq!(stats.stored_bytes, stored.len() as u64);
+        assert_eq!(stats.stored_lines, 12);
+        assert_eq!(stats.compacted_events, 10);
+        assert_eq!(
+            stats.storage_bytes_saved,
+            source.len().saturating_sub(stored.len()) as u64
+        );
+        assert_eq!(stats.source_sha256, hex::encode(Sha256::digest(&source)));
+        assert_eq!(stats.stored_sha256, hex::encode(Sha256::digest(&stored)));
+        let lines = String::from_utf8(stored).unwrap();
+        assert!(lines.contains(&unknown.to_string()));
+        assert!(lines.ends_with(&terminal.to_string()));
+        assert!(!lines.ends_with('\n'));
+        assert!(!stats.output_limit_exceeded);
+    }
+
+    #[test]
+    fn one_oversized_raw_update_is_bounded_only_after_canonical_compaction() {
+        let update = json!({
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "text_delta",
+                "delta": "x",
+                "partial": {"content": "x".repeat(4096)}
+            },
+            "message": {"content": "x".repeat(4096)}
+        });
+        let source = format!("{update}\n").into_bytes();
+        assert_eq!(source.len(), 8326);
+
+        let mut stored = Vec::new();
+        let stats = relay(source.as_slice(), &mut stored, 84).unwrap();
+        assert_eq!(
+            stored,
+            br#"{"assistantMessageEvent":{"delta":"x","type":"text_delta"},"type":"message_update"}
+"#
+        );
+        assert_eq!(stats.source_bytes, 8326);
+        assert_eq!(stats.source_lines, 1);
+        assert_eq!(stats.stored_bytes, 84);
+        assert_eq!(stats.stored_lines, 1);
+        assert_eq!(stats.compacted_events, 1);
+        assert_eq!(stats.storage_bytes_saved, 8242);
+        assert_eq!(
+            stats.source_sha256,
+            "374e23663575a3a4318637fd101abf695d13264ce6f97747c8efe4efc97161e7"
+        );
+        assert_eq!(
+            stats.stored_sha256,
+            "b21a99f2a0b8cea2e5d772bcd1fab6b03bc5c2610bdcf99cc020f2bd510a3912"
+        );
+        assert_eq!(stats.output_limit_bytes, 84);
+        assert!(!stats.output_limit_exceeded);
     }
 
     #[test]

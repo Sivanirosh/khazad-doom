@@ -32,8 +32,9 @@ use crate::agent::{
     RunnerEventKind, RunnerEventSink, RunnerLaunchFailure, RunnerMetadata, RunnerTranscript,
     collect_pi_wrapper_result, parse_pi_tui_worker_result_artifact,
     parse_pi_wrapper_result_artifact, prepare_pi_tui_worker_artifacts,
-    prepare_pi_wrapper_artifacts, recover_pi_wrapper_result_artifact, runner_from_spec,
-    wait_for_pi_wrapper_launch, worker_evidence_kind_for_runner, worker_evidence_label_for_runner,
+    prepare_pi_wrapper_artifacts, recover_pi_wrapper_result_artifact,
+    recover_pi_wrapper_terminal_runner_error, runner_from_spec, wait_for_pi_wrapper_launch,
+    worker_evidence_kind_for_runner, worker_evidence_label_for_runner,
 };
 use crate::agent_profile::{ProfileResolveInput, resolve_effective_worker_profile};
 use crate::artifact;
@@ -177,6 +178,7 @@ enum IntegrationMergeFaultStage {
 enum CockpitWorkerFaultStage {
     AfterExternalStartBeforeReadyEvidence,
     AfterDirectWrapperStartBeforeCollection,
+    RecoveredFailureEvidenceRecorded,
 }
 
 #[cfg(test)]
@@ -468,6 +470,19 @@ struct RecoveredCockpitResultData {
 struct RecoveredCockpitWorkerAttempt {
     attempt: ValidWorkerAttempt,
     usage: crate::agent::Usage,
+}
+
+struct RecoveredCockpitWorkerFailure {
+    ledger: WorkerAttemptLedger,
+    output_path: PathBuf,
+    worktree: PathBuf,
+    error: RunnerError,
+}
+
+struct WrapperRecoveryAuthority {
+    job: Job,
+    require_hash: bool,
+    expected_sha256: String,
 }
 
 struct RecoveredCockpitRepairAttempt {
@@ -1891,6 +1906,35 @@ impl Manager {
             .map(cockpit_resource_as_start_intent))
     }
 
+    fn recoverable_cockpit_worker_failure_start(
+        &self,
+        run_id: &str,
+        slice_id: &str,
+    ) -> Result<Option<workflow_events::CockpitWorkerStartIntentPayload>> {
+        let recoverable_launches = self
+            .state
+            .list_worker_attempt_ledger(run_id, slice_id)?
+            .into_iter()
+            .filter(|ledger| matches!(ledger.state.as_str(), "running" | "interrupted"))
+            .map(|ledger| ledger.launch_id)
+            .collect::<BTreeSet<_>>();
+        Ok(self
+            .state
+            .list_cockpit_worker_resources(run_id)?
+            .into_iter()
+            .rev()
+            .find(|resource| {
+                resource.slice_id == slice_id
+                    && resource.resource_kind == "wrapper_status_path"
+                    && resource
+                        .launch_id
+                        .is_some_and(|launch_id| recoverable_launches.contains(&launch_id))
+                    && !resource.result_path.is_empty()
+                    && !Path::new(&resource.result_path).exists()
+            })
+            .map(cockpit_resource_as_start_intent))
+    }
+
     fn recoverable_cockpit_worker_result_start(
         &self,
         run_id: &str,
@@ -1919,14 +1963,116 @@ impl Manager {
             .map(cockpit_resource_as_start_intent))
     }
 
-    fn recover_cockpit_result_data(
+    fn durable_worker_failure_history(
+        &self,
+        run_id: &str,
+        slice_id: &str,
+    ) -> Result<(Option<String>, Vec<String>, String)> {
+        let replay_attempts = self
+            .state
+            .list_worker_attempt_ledger(run_id, slice_id)?
+            .into_iter()
+            .filter(|ledger| matches!(ledger.state.as_str(), "running" | "interrupted"))
+            .map(|ledger| ledger.worker_retry_ordinal)
+            .collect::<BTreeSet<_>>();
+        let mut primary_failure = None;
+        let mut secondary_failures = Vec::new();
+        let mut last_failure = String::new();
+        for event in self.state.get_events(run_id, i64::MAX as usize)? {
+            if event.payload["slice_id"] != slice_id {
+                continue;
+            }
+            let (attempt, failure, durable_primary, durable_secondary) = match event.typ.as_str() {
+                workflow_events::WORKER_ERROR => {
+                    let failure: workflow_events::WorkerErrorPayload =
+                        serde_json::from_value(event.payload)
+                            .context("decode durable worker_error")?;
+                    (
+                        failure.attempt,
+                        failure.error,
+                        failure.primary_failure,
+                        failure.secondary_failures,
+                    )
+                }
+                workflow_events::WORKER_ATTEMPT_FAILURE => {
+                    let failure: workflow_events::WorkerAttemptFailurePayload =
+                        serde_json::from_value(event.payload)
+                            .context("decode durable worker_attempt_failure")?;
+                    (
+                        failure.attempt,
+                        failure.summary,
+                        failure.primary_failure,
+                        failure.secondary_failures,
+                    )
+                }
+                _ => continue,
+            };
+            if replay_attempts.contains(&attempt) {
+                // A crash can occur after writing this attempt's evidence but
+                // before terminalizing its immutable launch. Recompute that
+                // evidence from prior history so exact replay remains idempotent.
+                continue;
+            }
+            last_failure = failure;
+            if let Some(primary) = durable_primary {
+                primary_failure = Some(primary);
+                secondary_failures = durable_secondary;
+            } else {
+                remember_attempt_failure(
+                    &mut primary_failure,
+                    &mut secondary_failures,
+                    &last_failure,
+                );
+            }
+        }
+        Ok((primary_failure, secondary_failures, last_failure))
+    }
+
+    fn block_for_cockpit_worker_reconciliation<T>(
+        &self,
+        run: &Run,
+        slice: &Slice,
+        intent: &workflow_events::CockpitWorkerStartIntentPayload,
+        reconciliation_failure: &str,
+    ) -> Result<T> {
+        let message = format!(
+            "cockpit worker launch {} has durable intent but no authoritative terminal lifecycle outcome; refusing another launch identity until the Herdr resource is reconciled: {reconciliation_failure}",
+            intent.launch_identity
+        );
+        let already_recorded = self.state.get_events(&run.id, 10_000)?.iter().any(|event| {
+            event.typ == workflow_events::RUN_INCIDENT
+                && event.payload["kind"] == "cockpit_worker_reconciliation_required"
+                && event.payload["launch_identity"].as_u64() == Some(intent.launch_identity as u64)
+        });
+        if !already_recorded {
+            self.state.record_workflow_event(
+                &run.id,
+                &workflow_events::RunIncidentPayload::error(
+                    "cockpit_worker_reconciliation_required",
+                    &message,
+                )
+                .with_retryable(false)
+                .with_operator_action_required(true)
+                .with_extra("slice_id", &slice.id)
+                .with_extra("launch_id", intent.launch_id)
+                .with_extra("launch_stem", &intent.launch_stem)
+                .with_extra("launch_identity", intent.launch_identity)
+                .with_extra("resource_kind", &intent.resource_kind)
+                .with_extra("resource_identity", &intent.resource_identity)
+                .with_extra("result_path", &intent.result_path)
+                .with_extra("source_of_truth", &intent.source_of_truth)
+                .with_extra("fallback_refused", true),
+            )?;
+        }
+        Err(BlockedError::new(message).into())
+    }
+
+    fn cockpit_recovery_launch(
         &self,
         run: &Run,
         scope_id: &str,
         intent: &workflow_events::CockpitWorkerStartIntentPayload,
-        compiled_fallback_schema: &str,
-        recovery_job_kind: &str,
-    ) -> Result<Option<RecoveredCockpitResultData>> {
+    ) -> Result<Option<(WorkerAttemptLedger, PathBuf)>> {
         if intent.result_path.is_empty() {
             return Ok(None);
         }
@@ -1954,6 +2100,122 @@ impl Manager {
         }
         let store = artifact::Store::new(&run.repo_path);
         let output_path = store.output_path(&run.id, &format!("{}.json", ledger.output_stem));
+        Ok(Some((ledger, output_path)))
+    }
+
+    fn wrapper_recovery_authority(
+        &self,
+        run: &Run,
+        ledger: &WorkerAttemptLedger,
+        artifacts: &crate::artifact::PiWrapperArtifacts,
+        compiled_fallback_schema: &str,
+        recovery_job_kind: &str,
+    ) -> Result<WrapperRecoveryAuthority> {
+        let launch_id = ledger.launch_id;
+        let (require_hash, mut expected_sha256) = match (
+            ledger.result_contract_source.as_str(),
+            ledger.result_contract_schema_version,
+        ) {
+            ("khazad_owned_wrapper_artifacts", 1) | (KHAZAD_WORKER_RESULT_SOURCE_V2, 2) => {
+                (true, ledger.result_contract_sha256.clone())
+            }
+            ("legacy_pre_v2", 1) => (false, String::new()),
+            (source, version) => bail!(
+                "worker launch {launch_id} has no compatible durable wrapper result contract ({source:?}, version {version})"
+            ),
+        };
+        let recovery_schema = if artifacts.result_schema_path.exists() {
+            std::fs::read_to_string(&artifacts.result_schema_path).with_context(|| {
+                format!(
+                    "read persisted wrapper result schema {}",
+                    artifacts.result_schema_path.display()
+                )
+            })?
+        } else {
+            // Compatibility for wrapper launches created just before schema
+            // persistence shipped, while compiled bytes still attest the ledger.
+            compiled_fallback_schema.to_string()
+        };
+        let recovery_sha256 = format!("{:x}", Sha256::digest(recovery_schema.as_bytes()));
+        if require_hash && recovery_sha256 != expected_sha256 {
+            bail!(
+                "persisted wrapper schema hash mismatch for launch {launch_id}: durable launch expected {expected_sha256}, recovery schema has {recovery_sha256}"
+            );
+        }
+        if !require_hash {
+            expected_sha256 = recovery_sha256;
+        }
+
+        let store = artifact::Store::new(&run.repo_path);
+        let config = store.read_config()?;
+        let mut runtime = config.runtime;
+        if artifacts.command_path.exists() {
+            let command: serde_json::Value = artifact::read_json(&artifacts.command_path)
+                .with_context(|| {
+                    format!(
+                        "read persisted wrapper command {}",
+                        artifacts.command_path.display()
+                    )
+                })?;
+            // The flag was added after bounded journals shipped. Its absence
+            // means the launch used the original always-enabled wrapper.
+            runtime.raw_output_spill = command
+                .get("pi_event_journal_enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            if runtime.raw_output_spill {
+                runtime.pi_event_journal_max_bytes = command
+                    .get("pi_event_journal_max_bytes")
+                    .and_then(serde_json::Value::as_u64)
+                    .context(
+                        "journal-enabled wrapper command omitted pi_event_journal_max_bytes",
+                    )?;
+                let compaction_version = command
+                    .get("pi_event_journal_compaction_version")
+                    .and_then(serde_json::Value::as_u64)
+                    .context("journal-enabled wrapper command omitted compaction version")?;
+                if compaction_version != crate::pi_event_journal::PI_EVENT_JOURNAL_VERSION {
+                    bail!(
+                        "wrapper launch {launch_id} used unsupported Pi event journal compaction version {compaction_version}"
+                    );
+                }
+                runtime.validate()?;
+            }
+        } else {
+            // Pre-command-metadata wrappers can still recover successful JSON,
+            // but cannot provide launch-bound authority for typed overflow.
+            runtime.raw_output_spill = false;
+        }
+        Ok(WrapperRecoveryAuthority {
+            job: Job {
+                kind: recovery_job_kind.to_string(),
+                prompt: String::new(),
+                cwd: PathBuf::from(&ledger.worktree),
+                json_schema: recovery_schema,
+                env: BTreeMap::new(),
+                termination_grace_seconds: config.worker_termination_grace_seconds,
+                runtime,
+                raw_output_stem: None,
+            },
+            require_hash,
+            expected_sha256,
+        })
+    }
+
+    fn recover_cockpit_result_data(
+        &self,
+        run: &Run,
+        scope_id: &str,
+        intent: &workflow_events::CockpitWorkerStartIntentPayload,
+        compiled_fallback_schema: &str,
+        recovery_job_kind: &str,
+    ) -> Result<Option<RecoveredCockpitResultData>> {
+        let Some((ledger, output_path)) = self.cockpit_recovery_launch(run, scope_id, intent)?
+        else {
+            return Ok(None);
+        };
+        let launch_id = ledger.launch_id;
+        let store = artifact::Store::new(&run.repo_path);
         let result_data = match intent.resource_kind.as_str() {
             "herdr_agent_name" => {
                 if !Path::new(&intent.result_path).exists() {
@@ -1984,56 +2246,15 @@ impl Manager {
                 if artifacts.result_path.as_path() != Path::new(&intent.result_path) {
                     bail!("cockpit wrapper result path does not match durable launch artifacts");
                 }
-                let (require_hash, mut expected_sha256) = match (
-                    ledger.result_contract_source.as_str(),
-                    ledger.result_contract_schema_version,
-                ) {
-                    ("khazad_owned_wrapper_artifacts", 1) | (KHAZAD_WORKER_RESULT_SOURCE_V2, 2) => {
-                        (true, ledger.result_contract_sha256.clone())
-                    }
-                    ("legacy_pre_v2", 1) => (false, String::new()),
-                    (source, version) => bail!(
-                        "worker launch {launch_id} has no compatible durable wrapper result contract ({source:?}, version {version})"
-                    ),
-                };
+                let authority = self.wrapper_recovery_authority(
+                    run,
+                    &ledger,
+                    &artifacts,
+                    compiled_fallback_schema,
+                    recovery_job_kind,
+                )?;
                 if !artifacts.result_path.exists() {
-                    let recovery_schema = if artifacts.result_schema_path.exists() {
-                        std::fs::read_to_string(&artifacts.result_schema_path).with_context(
-                            || {
-                                format!(
-                                    "read persisted wrapper result schema {}",
-                                    artifacts.result_schema_path.display()
-                                )
-                            },
-                        )?
-                    } else {
-                        // Compatibility for wrapper launches created just before
-                        // schema persistence shipped. This fallback is valid only
-                        // while the compiled bytes still attest to the ledger.
-                        compiled_fallback_schema.to_string()
-                    };
-                    let recovery_sha256 =
-                        format!("{:x}", Sha256::digest(recovery_schema.as_bytes()));
-                    if require_hash && recovery_sha256 != expected_sha256 {
-                        bail!(
-                            "persisted wrapper schema hash mismatch for launch {launch_id}: durable launch expected {expected_sha256}, recovery schema has {recovery_sha256}"
-                        );
-                    }
-                    if !require_hash {
-                        expected_sha256 = recovery_sha256;
-                    }
-                    let config = store.read_config()?;
-                    let recovery_job = Job {
-                        kind: recovery_job_kind.to_string(),
-                        prompt: String::new(),
-                        cwd: PathBuf::from(&ledger.worktree),
-                        json_schema: recovery_schema,
-                        env: BTreeMap::new(),
-                        termination_grace_seconds: config.worker_termination_grace_seconds,
-                        runtime: config.runtime,
-                        raw_output_stem: None,
-                    };
-                    match recover_pi_wrapper_result_artifact(&recovery_job, &artifacts) {
+                    match recover_pi_wrapper_result_artifact(&authority.job, &artifacts) {
                         Ok(Some(_)) => {}
                         Ok(None) => return Ok(None),
                         Err(err) => {
@@ -2060,8 +2281,8 @@ impl Manager {
                 }
                 parse_pi_wrapper_result_artifact(
                     &artifacts.result_path,
-                    &expected_sha256,
-                    require_hash,
+                    &authority.expected_sha256,
+                    authority.require_hash,
                 )?
             }
             resource_kind => {
@@ -2087,6 +2308,59 @@ impl Manager {
             worktree,
             output,
             usage,
+        }))
+    }
+
+    fn recover_cockpit_worker_failure(
+        &self,
+        run: &Run,
+        slice: &Slice,
+        intent: &workflow_events::CockpitWorkerStartIntentPayload,
+    ) -> Result<Option<RecoveredCockpitWorkerFailure>> {
+        if intent.resource_kind != "wrapper_status_path"
+            || (!intent.result_path.is_empty() && Path::new(&intent.result_path).exists())
+        {
+            return Ok(None);
+        }
+        let Some((ledger, output_path)) = self.cockpit_recovery_launch(run, &slice.id, intent)?
+        else {
+            return Ok(None);
+        };
+        // Envelope retries and targeted repairs have their own bounded state
+        // machines. Only a primary implementation attempt is replayed here.
+        if ledger.kind != "slice-worker" {
+            return Ok(None);
+        }
+        let store = artifact::Store::new(&run.repo_path);
+        let artifacts = store.pi_wrapper_artifacts_for_output_path(&output_path)?;
+        if artifacts.result_path.as_path() != Path::new(&intent.result_path) {
+            bail!("cockpit wrapper result path does not match durable launch artifacts");
+        }
+        let authority = self.wrapper_recovery_authority(
+            run,
+            &ledger,
+            &artifacts,
+            WORKER_RESULT_SCHEMA,
+            "slice-worker",
+        )?;
+        let Some(error) = recover_pi_wrapper_terminal_runner_error(&authority.job, &artifacts)?
+        else {
+            return Ok(None);
+        };
+        let worktree = PathBuf::from(&ledger.worktree);
+        if !worktree.exists() {
+            let _git_lock = WORKTREE_ADD_LOCK
+                .lock()
+                .expect("worktree add mutex poisoned");
+            gitutil::worktree_prune(&run.repo_path)?;
+            gitutil::worktree_add_existing(&run.repo_path, &worktree, &ledger.branch)
+                .context("restore recovered worker-failure worktree")?;
+        }
+        Ok(Some(RecoveredCockpitWorkerFailure {
+            ledger,
+            output_path,
+            worktree,
+            error,
         }))
     }
 
@@ -2911,6 +3185,26 @@ impl Manager {
             .and_then(|err| err.classify_launch_failure(metadata))
     }
 
+    fn agent_launch_incident(
+        context: &AgentLaunchIncidentContext<'_>,
+        failure: &RunnerLaunchFailure,
+    ) -> workflow_events::RunIncidentPayload {
+        workflow_events::RunIncidentPayload::error(&failure.failure_kind, &failure.summary)
+            .with_failure_kind(&failure.failure_kind)
+            .with_extra("phase", context.phase)
+            .with_extra("slice_id", context.slice_id)
+            .with_extra("attempt", context.attempt)
+            .with_extra("agent", context.runner_name)
+            .with_extra("agent_profile", &context.metadata.profile)
+            .with_extra("agent_provider", &context.metadata.provider)
+            .with_extra("agent_model", &context.metadata.model)
+            .with_extra("agent_reasoning", &context.metadata.reasoning)
+            .with_extra("agent_mode", &context.metadata.mode)
+            .with_operator_action_required(failure.operator_action_required)
+            .with_retryable(failure.retryable)
+            .with_fix_commands(failure.fix_commands.clone())
+    }
+
     fn record_agent_launch_incident(
         &self,
         context: AgentLaunchIncidentContext<'_>,
@@ -2918,21 +3212,43 @@ impl Manager {
     ) -> Result<()> {
         self.state.record_workflow_event(
             &context.run.id,
-            &workflow_events::RunIncidentPayload::error(&failure.failure_kind, &failure.summary)
-                .with_failure_kind(&failure.failure_kind)
-                .with_extra("phase", context.phase)
-                .with_extra("slice_id", context.slice_id)
-                .with_extra("attempt", context.attempt)
-                .with_extra("agent", context.runner_name)
-                .with_extra("agent_profile", &context.metadata.profile)
-                .with_extra("agent_provider", &context.metadata.provider)
-                .with_extra("agent_model", &context.metadata.model)
-                .with_extra("agent_reasoning", &context.metadata.reasoning)
-                .with_extra("agent_mode", &context.metadata.mode)
-                .with_operator_action_required(failure.operator_action_required)
-                .with_retryable(failure.retryable)
-                .with_fix_commands(failure.fix_commands.clone()),
+            &Self::agent_launch_incident(&context, failure),
         )
+    }
+
+    fn record_recovered_agent_launch_incident_once(
+        &self,
+        context: AgentLaunchIncidentContext<'_>,
+        failure: &RunnerLaunchFailure,
+    ) -> Result<()> {
+        let expected = Self::agent_launch_incident(&context, failure);
+        let expected_json = serde_json::to_value(&expected)?;
+        let matching = self
+            .state
+            .get_events(&context.run.id, i64::MAX as usize)?
+            .into_iter()
+            .filter(|event| {
+                event.typ == workflow_events::RUN_INCIDENT
+                    && event.payload["kind"] == failure.failure_kind
+                    && event.payload["phase"] == context.phase
+                    && event.payload["slice_id"] == context.slice_id
+                    && event.payload["attempt"] == context.attempt
+            })
+            .collect::<Vec<_>>();
+        match matching.as_slice() {
+            [] => self.state.record_workflow_event(&context.run.id, &expected),
+            [existing] if existing.payload == expected_json => Ok(()),
+            [existing] => bail!(
+                "recovered worker launch failure contradicts durable incident: expected {}, found {}",
+                expected_json,
+                existing.payload
+            ),
+            _ => bail!(
+                "recovered worker launch failure has duplicate durable incidents for slice {} attempt {}",
+                context.slice_id,
+                context.attempt
+            ),
+        }
     }
 
     fn runner_for_options(
@@ -5914,6 +6230,237 @@ impl Manager {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn process_recovered_cockpit_worker_failure(
+        &self,
+        slice: &Slice,
+        ctx: &WorkerExecutionContext,
+        intent: &workflow_events::CockpitWorkerStartIntentPayload,
+        recovered: RecoveredCockpitWorkerFailure,
+        primary_failure: &mut Option<String>,
+        secondary_failures: &mut Vec<String>,
+        last_failure: &mut String,
+    ) -> Result<usize> {
+        let run = &ctx.run;
+        let attempt = recovered.ledger.worker_retry_ordinal;
+        let metadata = ctx.runner.metadata();
+        let runner_failure_kind = recovered.error.failure_kind();
+        let launch_failure = runner_failure_kind
+            .is_empty()
+            .then(|| {
+                self.classify_runner_launch_failure(
+                    &recovered.error as &(dyn Error + Send + Sync + 'static),
+                    &metadata,
+                )
+            })
+            .flatten();
+        let error = recovered.error.to_string();
+        *last_failure = launch_failure
+            .as_ref()
+            .map(|failure| failure.summary.clone())
+            .unwrap_or_else(|| error.clone());
+        remember_attempt_failure(primary_failure, secondary_failures, last_failure);
+        if recovered.ledger.state != "failed" {
+            let expected_call = agent_call(
+                "slice_worker",
+                &slice.id,
+                attempt,
+                "slice-worker",
+                ctx.runner.name(),
+                &metadata,
+                "failed",
+                Duration::ZERO,
+                Duration::ZERO,
+                None,
+                &error,
+            );
+            let matching_calls = ctx
+                .economics
+                .snapshot_in_memory()
+                .agent_calls
+                .into_iter()
+                .filter(|call| {
+                    call.phase == expected_call.phase
+                        && call.slice_id == expected_call.slice_id
+                        && call.attempt == expected_call.attempt
+                        && call.kind == expected_call.kind
+                })
+                .collect::<Vec<_>>();
+            match matching_calls.as_slice() {
+                [] => {
+                    ctx.economics
+                        .record_recovered_worker_call_once(expected_call)?;
+                }
+                [existing] if recovered_agent_call_matches(existing, &expected_call)? => {}
+                [existing] => bail!(
+                    "recovered worker failure economics contradict durable call: expected {}, found {}",
+                    serde_json::to_string(&expected_call)?,
+                    serde_json::to_string(existing)?
+                ),
+                _ => bail!(
+                    "recovered worker failure has duplicate durable economics for slice {} attempt {}",
+                    slice.id,
+                    attempt
+                ),
+            }
+
+            let store = artifact::Store::new(&run.repo_path);
+            let output_stem = recovered
+                .output_path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("worker-output");
+            let failure_path = store.output_path(&run.id, &format!("{output_stem}.failure.json"));
+            if failure_path.exists() {
+                let existing: serde_json::Value = artifact::read_json(&failure_path)?;
+                for (field, expected) in [
+                    ("run_id", json!(run.id)),
+                    ("slice_id", json!(slice.id)),
+                    ("attempt", json!(attempt)),
+                    ("phase", json!("worker_error")),
+                    ("error", json!(last_failure)),
+                    (
+                        "output_path",
+                        json!(recovered.output_path.to_string_lossy()),
+                    ),
+                    ("worktree_path", json!(recovered.worktree.to_string_lossy())),
+                ] {
+                    if existing.get(field) != Some(&expected) {
+                        bail!(
+                            "recovered worker failure artifact {} contradicts {field}",
+                            failure_path.display()
+                        );
+                    }
+                }
+            } else {
+                self.write_worker_attempt_failure_artifact(
+                    run,
+                    slice,
+                    attempt,
+                    "worker_error",
+                    last_failure,
+                    &recovered.worktree,
+                    &recovered.output_path,
+                    Some(&recovered.error),
+                )?;
+            }
+
+            let expected_event = workflow_events::WorkerErrorPayload {
+                slice_id: slice.id.clone(),
+                attempt,
+                error: last_failure.clone(),
+                primary_failure: primary_failure.clone(),
+                secondary_failures: secondary_failures.clone(),
+                failure_kind: launch_failure
+                    .as_ref()
+                    .map(|failure| failure.failure_kind.as_str())
+                    .filter(|kind| !kind.is_empty())
+                    .unwrap_or(runner_failure_kind)
+                    .to_string(),
+                retryable: launch_failure.as_ref().map(|failure| failure.retryable),
+                operator_action_required: launch_failure
+                    .as_ref()
+                    .map(|failure| failure.operator_action_required),
+            };
+            let matching_events = self
+                .state
+                .get_events(&run.id, i64::MAX as usize)?
+                .into_iter()
+                .filter(|event| {
+                    event.typ == workflow_events::WORKER_ERROR
+                        && event.payload["slice_id"] == slice.id
+                        && event.payload["attempt"] == attempt
+                })
+                .collect::<Vec<_>>();
+            match matching_events.as_slice() {
+                [] => self.state.record_workflow_event(&run.id, &expected_event)?,
+                [existing] if existing.payload == serde_json::to_value(&expected_event)? => {}
+                [existing] => bail!(
+                    "recovered worker failure contradicts durable worker_error: expected {}, found {}",
+                    serde_json::to_string(&expected_event)?,
+                    existing.payload
+                ),
+                _ => bail!(
+                    "recovered worker failure has duplicate durable worker_error events for slice {} attempt {}",
+                    slice.id,
+                    attempt
+                ),
+            }
+            #[cfg(test)]
+            if take_cockpit_worker_fault(CockpitWorkerFaultStage::RecoveredFailureEvidenceRecorded)
+            {
+                bail!("injected fault after recovered worker failure evidence");
+            }
+            if let Some(failure) = &launch_failure {
+                self.record_recovered_agent_launch_incident_once(
+                    AgentLaunchIncidentContext {
+                        run,
+                        phase: "worker_running",
+                        slice_id: &slice.id,
+                        attempt,
+                        runner_name: ctx.runner.name(),
+                        metadata: &metadata,
+                    },
+                    failure,
+                )?;
+                self.state.upsert_slice_run(&SliceRun {
+                    run_id: run.id.clone(),
+                    slice_id: slice.id.clone(),
+                    status: SliceStatus::Blocked,
+                    branch: recovered.ledger.branch.clone(),
+                    commit_sha: gitutil::head_sha(&recovered.worktree).unwrap_or_default(),
+                    attempts: attempt,
+                    last_error: failure.summary.clone(),
+                })?;
+            }
+            self.state.finish_recovered_worker_attempt(
+                recovered.ledger.launch_id,
+                "failed",
+                "recovered terminal wrapper failure",
+            )?;
+        }
+        self.record_reconciled_wrapper_terminal(run, intent, "FinishedFailureReplayed")?;
+        self.state.record_workflow_event(
+            &run.id,
+            &workflow_events::RunIncidentPayload::warning(
+                "cockpit_worker_failure_recovered",
+                format!(
+                    "replayed terminal wrapper failure for launch {} without launching another Pi process: {last_failure}",
+                    recovered.ledger.launch_id
+                ),
+            )
+            .with_retryable(
+                launch_failure
+                    .as_ref()
+                    .map(|failure| failure.retryable)
+                    .unwrap_or(true),
+            )
+            .with_operator_action_required(
+                launch_failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.operator_action_required),
+            )
+            .with_failure_kind(
+                launch_failure
+                    .as_ref()
+                    .map(|failure| failure.failure_kind.as_str())
+                    .unwrap_or(runner_failure_kind),
+            )
+            .with_extra("slice_id", &slice.id)
+            .with_extra("attempt", attempt)
+            .with_extra("launch_id", recovered.ledger.launch_id)
+            .with_extra("launch_stem", &recovered.ledger.output_stem)
+            .with_extra("launch_identity", intent.launch_identity)
+            .with_extra("result_path", &intent.result_path)
+            .with_extra("implementation_budget_consumed", false)
+            .with_extra("agent_call_started", false),
+        )?;
+        if let Some(failure) = launch_failure {
+            return Err(BlockedError::new(failure.summary).into());
+        }
+        Ok(attempt)
+    }
+
     fn process_recovered_cockpit_worker_result(
         &self,
         slice: &Slice,
@@ -6450,9 +6997,8 @@ impl Manager {
         let verification_cache = ctx.verification_cache.clone();
         let store = artifact::Store::new(&run.repo_path);
         let mut all_checks = Vec::new();
-        let mut last_failure = String::new();
-        let mut primary_failure: Option<String> = None;
-        let mut secondary_failures: Vec<String> = Vec::new();
+        let (mut primary_failure, mut secondary_failures, mut last_failure) =
+            self.durable_worker_failure_history(&run.id, &slice.id)?;
         let mut consumed_retry_budget = self
             .state
             .list_worker_attempt_ledger(&run.id, &slice.id)?
@@ -6465,6 +7011,56 @@ impl Manager {
             self.try_resume_retained_candidate_verification(slice, ctx, consumed_retry_budget)?
         {
             return Ok(outcome);
+        }
+        if let Some(intent) = self.recoverable_cockpit_worker_failure_start(&run.id, &slice.id)? {
+            if let Some(recovered) = self.recover_cockpit_worker_failure(run, slice, &intent)? {
+                let recovered_attempt = self.process_recovered_cockpit_worker_failure(
+                    slice,
+                    ctx,
+                    &intent,
+                    recovered,
+                    &mut primary_failure,
+                    &mut secondary_failures,
+                    &mut last_failure,
+                )?;
+                consumed_retry_budget = consumed_retry_budget.max(recovered_attempt);
+                if recovered_attempt >= MAX_WORKER_ATTEMPTS {
+                    let message = final_attempt_failure_message(
+                        &slice.id,
+                        primary_failure.as_deref(),
+                        &last_failure,
+                        &secondary_failures,
+                    );
+                    self.state.update_slice_status(
+                        &run.id,
+                        &slice.id,
+                        SliceStatus::Failed,
+                        &message,
+                    )?;
+                    bail!(message);
+                }
+            } else if let Some(recovered) =
+                self.recover_cockpit_worker_result(run, slice, &intent)?
+            {
+                if let Some(outcome) =
+                    self.process_recovered_cockpit_worker_result(slice, ctx, &intent, recovered)?
+                {
+                    return Ok(outcome);
+                }
+                consumed_retry_budget = consumed_retry_budget.max(intent.attempt);
+            } else {
+                let remains_unresolved = self
+                    .unresolved_cockpit_worker_start(&run.id, &slice.id)?
+                    .is_some_and(|unresolved| unresolved.launch_id == intent.launch_id);
+                if !remains_unresolved {
+                    return self.block_for_cockpit_worker_reconciliation(
+                        run,
+                        slice,
+                        &intent,
+                        "the terminal-projected wrapper does not yet have full finished STATUS plus EXIT evidence",
+                    );
+                }
+            }
         }
         if let Some(intent) = self.recoverable_cockpit_worker_result_start(&run.id, &slice.id)?
             && let Some(recovered) = self.recover_cockpit_worker_result(run, slice, &intent)?
@@ -6512,38 +7108,12 @@ impl Manager {
                     Err(err) => Some(format!("Herdr reconciliation failed: {err:#}")),
                 };
                 if let Some(reconciliation_failure) = reconciliation_failure {
-                    let message = format!(
-                        "cockpit worker launch {} has durable intent but no authoritative terminal lifecycle outcome; refusing another launch identity until the Herdr resource is reconciled: {reconciliation_failure}",
-                        intent.launch_identity
+                    return self.block_for_cockpit_worker_reconciliation(
+                        run,
+                        slice,
+                        &intent,
+                        &reconciliation_failure,
                     );
-                    let already_recorded =
-                        self.state.get_events(&run.id, 10_000)?.iter().any(|event| {
-                            event.typ == workflow_events::RUN_INCIDENT
-                                && event.payload["kind"] == "cockpit_worker_reconciliation_required"
-                                && event.payload["launch_identity"].as_u64()
-                                    == Some(intent.launch_identity as u64)
-                        });
-                    if !already_recorded {
-                        self.state.record_workflow_event(
-                            &run.id,
-                            &workflow_events::RunIncidentPayload::error(
-                                "cockpit_worker_reconciliation_required",
-                                &message,
-                            )
-                            .with_retryable(false)
-                            .with_operator_action_required(true)
-                            .with_extra("slice_id", &slice.id)
-                            .with_extra("launch_id", intent.launch_id)
-                            .with_extra("launch_stem", &intent.launch_stem)
-                            .with_extra("launch_identity", intent.launch_identity)
-                            .with_extra("resource_kind", &intent.resource_kind)
-                            .with_extra("resource_identity", &intent.resource_identity)
-                            .with_extra("result_path", &intent.result_path)
-                            .with_extra("source_of_truth", &intent.source_of_truth)
-                            .with_extra("fallback_refused", true),
-                        )?;
-                    }
-                    return Err(BlockedError::new(message).into());
                 }
             }
         }
@@ -7889,12 +8459,16 @@ impl Manager {
         ) {
             Ok(result) => result,
             Err(err) => {
-                let launch_failure =
-                    self.classify_runner_launch_failure(err.as_ref(), request.runner_metadata);
                 let runner_failure_kind = err
                     .downcast_ref::<RunnerError>()
                     .map(RunnerError::failure_kind)
                     .unwrap_or_default();
+                let launch_failure = runner_failure_kind
+                    .is_empty()
+                    .then(|| {
+                        self.classify_runner_launch_failure(err.as_ref(), request.runner_metadata)
+                    })
+                    .flatten();
                 *request.last_failure = launch_failure
                     .as_ref()
                     .map(|failure| failure.summary.clone())
@@ -8889,8 +9463,16 @@ impl Manager {
                     if cancel.is_cancelled() {
                         return Err(CancelledError::new("run cancelled").into());
                     }
-                    if let Some(launch_failure) =
-                        self.classify_runner_launch_failure(err.as_ref(), &runner_metadata)
+                    let runner_failure_kind = err
+                        .downcast_ref::<RunnerError>()
+                        .map(RunnerError::failure_kind)
+                        .unwrap_or_default();
+                    if let Some(launch_failure) = runner_failure_kind
+                        .is_empty()
+                        .then(|| {
+                            self.classify_runner_launch_failure(err.as_ref(), &runner_metadata)
+                        })
+                        .flatten()
                     {
                         self.record_agent_launch_incident(
                             AgentLaunchIncidentContext {
@@ -10017,6 +10599,22 @@ struct LightweightCheckContext<'a> {
     economics: RunEconomicsRecorder,
     verification_cache: VerificationCommandCache,
     output_dir: PathBuf,
+}
+
+fn recovered_agent_call_matches(
+    existing: &crate::domain::AgentCallEconomics,
+    expected: &crate::domain::AgentCallEconomics,
+) -> Result<bool> {
+    let mut existing = serde_json::to_value(existing)?;
+    let mut expected = serde_json::to_value(expected)?;
+    for call in [&mut existing, &mut expected] {
+        let object = call
+            .as_object_mut()
+            .context("agent-call economics must serialize as an object")?;
+        object.remove("duration_ms");
+        object.remove("operator_pause_ms");
+    }
+    Ok(existing == expected)
 }
 
 fn remember_attempt_failure(
@@ -12023,7 +12621,11 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Err(RunnerError::with_failure_kind(
                 "deterministic Pi event journal overflow",
-                RunnerTranscript::default(),
+                RunnerTranscript {
+                    stderr_tail: "No API key found for openai. Use /login to log into a provider via OAuth or API key."
+                        .to_string(),
+                    ..RunnerTranscript::default()
+                },
                 crate::pi_event_journal::WORKER_OUTPUT_LIMIT_FAILURE_KIND,
             )
             .into())
@@ -12304,7 +12906,7 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"
         let mut permissions = fs::metadata(&fake_pi)?.permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&fake_pi, permissions)?;
-        let _child_binary_guard = TestChildBinaryGuard::install(fake_pi.clone());
+        let _child_binary_guard = TestChildBinaryGuard::install(test_khazad_binary()?);
         let runner = Arc::new(PiRunner {
             bin: fake_pi.to_string_lossy().to_string(),
             extra_args: Vec::new(),
@@ -12382,6 +12984,636 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"
             .expect("direct terminal evidence")
             .id;
         assert!(intent_id < terminal_id);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_direct_overflow_replays_failure_then_uses_next_ordinary_attempt() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let base_sha = gitutil::head_sha(repo.path())?;
+        let store = ArtifactStore::new(repo.path());
+        store.ensure_layout()?;
+        let worker_slice = slice("slice-001");
+        store.write_slice(&worker_slice, true)?;
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().join("khazad-home"),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let run = test_run("run-direct-overflow-replay", repo.path(), "slice-001")?;
+        state.insert_run(&run)?;
+        let prior_ledger = state.allocate_worker_attempt(
+            &run.id,
+            "slice-001",
+            1,
+            1,
+            0,
+            0,
+            "slice-worker",
+            &paths.repo_worktree_dir(&run.repo_id, &run.id),
+        )?;
+        state.mark_worker_attempt_launched(prior_ledger.launch_id)?;
+        state.finish_worker_attempt(prior_ledger.launch_id, "failed", "prior ordinary failure")?;
+        state.record_workflow_event(
+            &run.id,
+            &workflow_events::WorkerErrorPayload {
+                slice_id: worker_slice.id.clone(),
+                attempt: 1,
+                error: "prior ordinary failure".to_string(),
+                primary_failure: Some("prior ordinary failure".to_string()),
+                secondary_failures: Vec::new(),
+                failure_kind: String::new(),
+                retryable: None,
+                operator_action_required: None,
+            },
+        )?;
+        state.record_workflow_event(
+            &run.id,
+            &workflow_events::WorkerAttemptFailurePayload {
+                slice_id: worker_slice.id.clone(),
+                attempt: 1,
+                envelope_retry: 1,
+                phase: "worker_envelope".to_string(),
+                failure_kind: "worker_result_invalid".to_string(),
+                summary: "prior envelope failure".to_string(),
+                evidence_path: String::new(),
+                retry_disposition: "retry".to_string(),
+                repair_disposition: "not_eligible".to_string(),
+                primary_failure: Some("prior ordinary failure".to_string()),
+                secondary_failures: vec!["prior envelope failure".to_string()],
+            },
+        )?;
+        let ledger = state.allocate_worker_attempt(
+            &run.id,
+            "slice-001",
+            1,
+            2,
+            0,
+            0,
+            "slice-worker",
+            &paths.repo_worktree_dir(&run.repo_id, &run.id),
+        )?;
+        let worker_worktree = PathBuf::from(&ledger.worktree);
+        gitutil::worktree_add(repo.path(), &worker_worktree, &ledger.branch, &base_sha)?;
+        state.mark_worker_attempt_launched(ledger.launch_id)?;
+        state.upsert_slice_run(&SliceRun {
+            run_id: run.id.clone(),
+            slice_id: worker_slice.id.clone(),
+            status: SliceStatus::Running,
+            branch: ledger.branch.clone(),
+            commit_sha: String::new(),
+            attempts: 2,
+            last_error: "prior ordinary failure".to_string(),
+        })?;
+
+        let fake_pi = home.path().join("overflowing-fake-pi");
+        let event = json!({
+            "type": "message_end",
+            "message": {"content": "x".repeat(4096)}
+        });
+        fs::write(
+            &fake_pi,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' 'No API key found for openai.' 'Use /login to log into a provider via OAuth or API key.' >&2\ncat <<'KHAZAD_EVENT'\n{event}\nKHAZAD_EVENT\n"
+            ),
+        )?;
+        let mut permissions = fs::metadata(&fake_pi)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&fake_pi, permissions)?;
+        let _child_binary_guard = TestChildBinaryGuard::install(test_khazad_binary()?);
+
+        let mut launch_config = WorkflowConfig::default();
+        launch_config.runtime.pi_event_journal_max_bytes = 256;
+        let context = WorkerAttemptContext::new(
+            &run.id,
+            "worker",
+            &worker_slice.id,
+            2,
+            Some(ledger.launch_id),
+            Some(&ledger.output_stem),
+            &launch_config,
+            false,
+        );
+        let output_path = store.output_path(&run.id, &format!("{}.json", ledger.output_stem));
+        let manager = Manager::new(paths.clone(), state.clone());
+        inject_cockpit_worker_fault(
+            CockpitWorkerFaultStage::AfterDirectWrapperStartBeforeCollection,
+        );
+        manager
+            .run_herdr_worker_or_direct(
+                PiCommandSpec {
+                    bin: fake_pi.to_string_lossy().to_string(),
+                    args: Vec::new(),
+                },
+                Job {
+                    kind: "slice-worker".to_string(),
+                    prompt: "overflow the canonical event journal".to_string(),
+                    cwd: worker_worktree.clone(),
+                    json_schema: crate::workflow::schema::WORKER_RESULT_SCHEMA.to_string(),
+                    env: BTreeMap::new(),
+                    termination_grace_seconds: 1,
+                    runtime: launch_config.runtime.clone(),
+                    raw_output_stem: None,
+                },
+                CancellationToken::new(),
+                None,
+                &context,
+                &run,
+                CockpitMode::Direct,
+                &output_path,
+            )
+            .expect_err("fault must simulate daemon loss after wrapper launch");
+        let wrapper = store.pi_wrapper_artifacts_for_output_path(&output_path)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let finished = wrapper.exit_path.exists()
+                && artifact::read_json::<serde_json::Value>(&wrapper.status_path)
+                    .ok()
+                    .and_then(|status| status["state"].as_str().map(str::to_string))
+                    .as_deref()
+                    == Some("finished");
+            if finished || Instant::now() >= deadline {
+                assert!(
+                    finished,
+                    "overflow wrapper did not publish final STATUS and EXIT"
+                );
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!wrapper.result_path.exists());
+        let command: serde_json::Value = artifact::read_json(&wrapper.command_path)?;
+        assert_eq!(command["pi_event_journal_enabled"], true);
+        assert_eq!(command["pi_event_journal_max_bytes"], 256);
+        let stats: serde_json::Value =
+            artifact::read_json(wrapper.stdout_path.with_extension("journal.json"))?;
+        assert_eq!(stats["output_limit_exceeded"], true);
+        manager.record_cockpit_resource_terminal(
+            &run,
+            &context,
+            "cockpit_worker_terminal_observed",
+            "wrapper_exit_published",
+        )?;
+        assert!(
+            manager
+                .unresolved_cockpit_worker_start(&run.id, &worker_slice.id)?
+                .is_none(),
+            "terminal presentation projection must not remain unresolved"
+        );
+        let recovered_error = super::recover_pi_wrapper_terminal_runner_error(
+            &Job {
+                kind: "slice-worker".to_string(),
+                prompt: String::new(),
+                cwd: worker_worktree.clone(),
+                json_schema: crate::workflow::schema::WORKER_RESULT_SCHEMA.to_string(),
+                env: BTreeMap::new(),
+                termination_grace_seconds: 1,
+                runtime: launch_config.runtime.clone(),
+                raw_output_stem: None,
+            },
+            &wrapper,
+        )?
+        .expect("terminal overflow must be recoverable")
+        .to_string();
+        let finished_status: serde_json::Value = artifact::read_json(&wrapper.status_path)?;
+        let mut launched_status = finished_status.clone();
+        launched_status["state"] = json!("launched");
+        launched_status
+            .as_object_mut()
+            .expect("wrapper status object")
+            .remove("exit_code");
+        artifact::write_json(&wrapper.status_path, &launched_status)?;
+        assert!(wrapper.exit_path.exists(), "EXIT must remain durable");
+        let prior_economics = RunEconomicsRecorder::new("targeted", false, 3, 2, 1, 1, 3)
+            .with_durable_store(state.clone(), run.id.clone())?;
+        prior_economics.record_agent_call(super::agent_call(
+            "slice_worker",
+            &worker_slice.id,
+            2,
+            "slice-worker",
+            "fake",
+            &RunnerMetadata::default(),
+            "failed",
+            Duration::from_millis(137),
+            Duration::from_millis(19),
+            None,
+            &recovered_error,
+        ))?;
+        drop(prior_economics);
+
+        state.reconcile_unlaunched_worker_attempts(
+            &run.id,
+            "simulate daemon loss after terminal wrapper overflow",
+        )?;
+        drop(manager);
+        drop(state);
+
+        let reopened = StateStore::open(paths.db_file())?;
+        let restarted = Manager::new(paths.clone(), reopened.clone());
+        let runner = Arc::new(CountingFakeRunner::default());
+        let previous_economics = reopened
+            .load_run_economics(&run.id)?
+            .expect("pre-replay economics");
+        let economics = RunEconomicsRecorder::new("targeted", false, 3, 2, 1, 1, 3)
+            .with_previous_snapshot(previous_economics)
+            .with_durable_store(reopened.clone(), run.id.clone())?;
+        let execution = WorkerExecutionContext {
+            run: run.clone(),
+            execution_epoch: 1,
+            root_worktree: repo.path().to_path_buf(),
+            slice_base_sha: base_sha.clone(),
+            dependency_summary: BTreeMap::new(),
+            cancel: CancellationToken::new(),
+            runner: runner.clone(),
+            // Deliberately differs from the immutable launch limit. Recovery
+            // must type the sidecar against command metadata (256), not this.
+            config: WorkflowConfig::default(),
+            cockpit_mode: CockpitMode::Direct,
+            economics: economics.clone(),
+            verification_cache: VerificationCommandCache::default(),
+            native_pi_tui_worker: false,
+        };
+        let partial_publication = match restarted.run_slice_worker(&worker_slice, &execution) {
+            Ok(_) => panic!("partial wrapper terminal publication allowed another attempt"),
+            Err(error) => error,
+        };
+        assert!(
+            partial_publication
+                .to_string()
+                .contains("full finished STATUS plus EXIT evidence")
+        );
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+        let partial_ledgers = reopened.list_worker_attempt_ledger(&run.id, &worker_slice.id)?;
+        assert_eq!(partial_ledgers.len(), 2);
+        assert_eq!(partial_ledgers[1].launch_id, ledger.launch_id);
+        assert_eq!(partial_ledgers[1].state, "interrupted");
+        let partial_events = reopened.get_events(&run.id, 1_000)?;
+        assert!(!partial_events.iter().any(|event| {
+            event.typ == workflow_events::WORKER_ERROR && event.payload["attempt"] == 2
+        }));
+        assert_eq!(
+            partial_events
+                .iter()
+                .filter(|event| {
+                    event.typ == workflow_events::RUN_INCIDENT
+                        && event.payload["kind"] == "cockpit_worker_reconciliation_required"
+                        && event.payload["launch_id"] == ledger.launch_id
+                })
+                .count(),
+            1
+        );
+        artifact::write_json(&wrapper.status_path, &finished_status)?;
+
+        inject_cockpit_worker_fault(CockpitWorkerFaultStage::RecoveredFailureEvidenceRecorded);
+        let replay_fault = match restarted.run_slice_worker(&worker_slice, &execution) {
+            Ok(_) => panic!("fault did not interrupt recovered failure replay"),
+            Err(error) => error,
+        };
+        assert!(
+            replay_fault
+                .to_string()
+                .contains("injected fault after recovered worker failure evidence")
+        );
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(economics.snapshot().agent_call_count, 1);
+        assert_eq!(
+            reopened
+                .get_events(&run.id, 1_000)?
+                .iter()
+                .filter(|event| {
+                    event.typ == workflow_events::WORKER_ERROR && event.payload["attempt"] == 2
+                })
+                .count(),
+            1
+        );
+        let interrupted_ledgers = reopened.list_worker_attempt_ledger(&run.id, &worker_slice.id)?;
+        assert_eq!(interrupted_ledgers[0].state, "failed");
+        assert_eq!(interrupted_ledgers[1].state, "interrupted");
+        let recovered_event = reopened
+            .get_events(&run.id, 1_000)?
+            .into_iter()
+            .find(|event| {
+                event.typ == workflow_events::WORKER_ERROR && event.payload["attempt"] == 2
+            })
+            .expect("recovered attempt worker_error");
+        assert_eq!(
+            recovered_event.payload["primary_failure"],
+            "prior ordinary failure"
+        );
+        assert_eq!(
+            recovered_event.payload["secondary_failures"],
+            json!(["prior envelope failure", recovered_error])
+        );
+        let failure_path =
+            store.output_path(&run.id, &format!("{}.failure.json", ledger.output_stem));
+        let failure_artifact_before_replay = fs::read(&failure_path)?;
+        drop(execution);
+        drop(restarted);
+        drop(economics);
+        drop(reopened);
+
+        let reopened = StateStore::open(paths.db_file())?;
+        let restarted = Manager::new(paths, reopened.clone());
+        let previous_economics = reopened
+            .load_run_economics(&run.id)?
+            .expect("mid-replay economics");
+        let economics = RunEconomicsRecorder::new("targeted", false, 3, 2, 1, 1, 3)
+            .with_previous_snapshot(previous_economics)
+            .with_durable_store(reopened.clone(), run.id.clone())?;
+        let execution = WorkerExecutionContext {
+            run: run.clone(),
+            execution_epoch: 1,
+            root_worktree: repo.path().to_path_buf(),
+            slice_base_sha: base_sha,
+            dependency_summary: BTreeMap::new(),
+            cancel: CancellationToken::new(),
+            runner: runner.clone(),
+            config: WorkflowConfig::default(),
+            cockpit_mode: CockpitMode::Direct,
+            economics: economics.clone(),
+            verification_cache: VerificationCommandCache::default(),
+            native_pi_tui_worker: false,
+        };
+        let outcome = restarted.run_slice_worker(&worker_slice, &execution)?;
+        assert_ne!(outcome.launch_id, ledger.launch_id);
+        assert_eq!(outcome.attempts, 3);
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+
+        let ledgers = reopened.list_worker_attempt_ledger(&run.id, &worker_slice.id)?;
+        assert_eq!(ledgers.len(), 3);
+        assert_eq!(ledgers[0].launch_id, prior_ledger.launch_id);
+        assert_eq!(ledgers[0].state, "failed");
+        assert_eq!(ledgers[1].launch_id, ledger.launch_id);
+        assert_eq!(ledgers[1].state, "failed");
+        assert_eq!(
+            ledgers[1].failure_cause,
+            "recovered terminal wrapper failure"
+        );
+        assert_eq!(ledgers[0].worker_retry_ordinal, 1);
+        assert_eq!(ledgers[1].worker_retry_ordinal, 2);
+        assert_eq!(ledgers[2].worker_retry_ordinal, 3);
+        assert_eq!(ledgers[2].state, "succeeded");
+        assert!(ledgers.iter().all(|entry| entry.kind == "slice-worker"));
+        let events = reopened.get_events(&run.id, 1_000)?;
+        let overflow_errors = events
+            .iter()
+            .filter(|event| {
+                event.typ == workflow_events::WORKER_ERROR
+                    && event.payload["attempt"] == 2
+                    && event.payload["failure_kind"]
+                        == crate::pi_event_journal::WORKER_OUTPUT_LIMIT_FAILURE_KIND
+            })
+            .count();
+        assert_eq!(overflow_errors, 1);
+        assert!(!events.iter().any(|event| {
+            event.typ == workflow_events::RUN_INCIDENT
+                && (event.payload["kind"] == crate::agent::AGENT_AUTH_REQUIRED_FAILURE_KIND
+                    || event.payload["failure_kind"]
+                        == crate::agent::AGENT_AUTH_REQUIRED_FAILURE_KIND)
+        }));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event.typ == workflow_events::WORKER_ATTEMPT_FINISHED
+                        && event.payload["launch_id"] == ledger.launch_id
+                        && event.payload["state"] == "failed"
+                })
+                .count(),
+            1
+        );
+        assert_eq!(fs::read(&failure_path)?, failure_artifact_before_replay);
+        let durable_economics = economics.snapshot();
+        assert_eq!(durable_economics.agent_call_count, 2);
+        assert_eq!(
+            durable_economics
+                .agent_calls
+                .iter()
+                .filter(|call| call.attempt == 2 && call.status == "failed")
+                .count(),
+            1
+        );
+        let recovered_call = durable_economics
+            .agent_calls
+            .iter()
+            .find(|call| call.attempt == 2)
+            .expect("durable recovered economics");
+        assert_eq!(recovered_call.duration_ms, 137);
+        assert_eq!(recovered_call.operator_pause_ms, 19);
+        assert_eq!(
+            reopened.list_cockpit_worker_resources(&run.id)?[0].terminal_state,
+            "cockpit_worker_terminal_observed"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_direct_untyped_auth_failure_is_classified_on_restart_without_retry() -> Result<()>
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let base_sha = gitutil::head_sha(repo.path())?;
+        let store = ArtifactStore::new(repo.path());
+        store.ensure_layout()?;
+        let worker_slice = slice("slice-001");
+        store.write_slice(&worker_slice, true)?;
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().join("khazad-home"),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let run = test_run("run-direct-auth-replay", repo.path(), "slice-001")?;
+        state.insert_run(&run)?;
+        let ledger = state.allocate_worker_attempt(
+            &run.id,
+            &worker_slice.id,
+            1,
+            1,
+            0,
+            0,
+            "slice-worker",
+            &paths.repo_worktree_dir(&run.repo_id, &run.id),
+        )?;
+        let worker_worktree = PathBuf::from(&ledger.worktree);
+        gitutil::worktree_add(repo.path(), &worker_worktree, &ledger.branch, &base_sha)?;
+        state.mark_worker_attempt_launched(ledger.launch_id)?;
+        state.upsert_slice_run(&SliceRun {
+            run_id: run.id.clone(),
+            slice_id: worker_slice.id.clone(),
+            status: SliceStatus::Running,
+            branch: ledger.branch.clone(),
+            commit_sha: String::new(),
+            attempts: 1,
+            last_error: String::new(),
+        })?;
+
+        let fake_pi = home.path().join("auth-failing-fake-pi");
+        fs::write(
+            &fake_pi,
+            "#!/bin/sh\nprintf '%s\\n' 'No API key found for openai.' 'Use /login to log into a provider via OAuth or API key.' >&2\nexit 42\n",
+        )?;
+        let mut permissions = fs::metadata(&fake_pi)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&fake_pi, permissions)?;
+        let _child_binary_guard = TestChildBinaryGuard::install(test_khazad_binary()?);
+
+        let config = WorkflowConfig::default();
+        let context = WorkerAttemptContext::new(
+            &run.id,
+            "worker",
+            &worker_slice.id,
+            1,
+            Some(ledger.launch_id),
+            Some(&ledger.output_stem),
+            &config,
+            false,
+        );
+        let output_path = store.output_path(&run.id, &format!("{}.json", ledger.output_stem));
+        let manager = Manager::new(paths.clone(), state.clone());
+        inject_cockpit_worker_fault(
+            CockpitWorkerFaultStage::AfterDirectWrapperStartBeforeCollection,
+        );
+        manager
+            .run_herdr_worker_or_direct(
+                PiCommandSpec {
+                    bin: fake_pi.to_string_lossy().to_string(),
+                    args: Vec::new(),
+                },
+                Job {
+                    kind: "slice-worker".to_string(),
+                    prompt: "fail with an auth-like environment error".to_string(),
+                    cwd: worker_worktree,
+                    json_schema: crate::workflow::schema::WORKER_RESULT_SCHEMA.to_string(),
+                    env: BTreeMap::new(),
+                    termination_grace_seconds: 1,
+                    runtime: config.runtime.clone(),
+                    raw_output_stem: None,
+                },
+                CancellationToken::new(),
+                None,
+                &context,
+                &run,
+                CockpitMode::Direct,
+                &output_path,
+            )
+            .expect_err("fault must simulate daemon loss after wrapper launch");
+        let wrapper = store.pi_wrapper_artifacts_for_output_path(&output_path)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let finished = wrapper.exit_path.exists()
+                && artifact::read_json::<serde_json::Value>(&wrapper.status_path)
+                    .ok()
+                    .and_then(|status| status["state"].as_str().map(str::to_string))
+                    .as_deref()
+                    == Some("finished");
+            if finished || Instant::now() >= deadline {
+                assert!(
+                    finished,
+                    "auth-failing wrapper did not publish STATUS and EXIT"
+                );
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!wrapper.result_path.exists());
+        let untyped = super::recover_pi_wrapper_terminal_runner_error(
+            &Job {
+                kind: "slice-worker".to_string(),
+                prompt: String::new(),
+                cwd: PathBuf::from(&ledger.worktree),
+                json_schema: crate::workflow::schema::WORKER_RESULT_SCHEMA.to_string(),
+                env: BTreeMap::new(),
+                termination_grace_seconds: 1,
+                runtime: config.runtime.clone(),
+                raw_output_stem: None,
+            },
+            &wrapper,
+        )?
+        .expect("generic terminal failure must recover");
+        assert!(untyped.failure_kind().is_empty());
+        state.reconcile_unlaunched_worker_attempts(
+            &run.id,
+            "simulate restart after auth-like terminal wrapper failure",
+        )?;
+        drop(manager);
+        drop(state);
+
+        let reopened = StateStore::open(paths.db_file())?;
+        let restarted = Manager::new(paths, reopened.clone());
+        let runner = Arc::new(CountingFakeRunner::default());
+        let economics = RunEconomicsRecorder::new("targeted", false, 3, 2, 1, 1, 3)
+            .with_durable_store(reopened.clone(), run.id.clone())?;
+        let execution = WorkerExecutionContext {
+            run: run.clone(),
+            execution_epoch: 1,
+            root_worktree: repo.path().to_path_buf(),
+            slice_base_sha: base_sha,
+            dependency_summary: BTreeMap::new(),
+            cancel: CancellationToken::new(),
+            runner: runner.clone(),
+            config,
+            cockpit_mode: CockpitMode::Direct,
+            economics,
+            verification_cache: VerificationCommandCache::default(),
+            native_pi_tui_worker: false,
+        };
+        let failure = match restarted.run_slice_worker(&worker_slice, &execution) {
+            Ok(_) => panic!("auth-like recovery did not block the slice"),
+            Err(error) => error,
+        };
+        assert!(!failure.to_string().trim().is_empty());
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+
+        let ledgers = reopened.list_worker_attempt_ledger(&run.id, &worker_slice.id)?;
+        assert_eq!(
+            ledgers.len(),
+            1,
+            "recovery must not allocate an ordinary retry"
+        );
+        assert_eq!(ledgers[0].launch_id, ledger.launch_id);
+        assert_eq!(ledgers[0].state, "failed");
+        let slice_runs = reopened.get_slice_runs(&run.id)?;
+        assert_eq!(slice_runs.len(), 1);
+        assert_eq!(slice_runs[0].status, SliceStatus::Blocked);
+        let events = reopened.get_events(&run.id, 1_000)?;
+        let worker_errors = events
+            .iter()
+            .filter(|event| {
+                event.typ == workflow_events::WORKER_ERROR
+                    && event.payload["attempt"] == 1
+                    && event.payload["failure_kind"]
+                        == crate::agent::AGENT_AUTH_REQUIRED_FAILURE_KIND
+            })
+            .count();
+        assert_eq!(worker_errors, 1);
+        let auth_incidents = events
+            .iter()
+            .filter(|event| {
+                event.typ == workflow_events::RUN_INCIDENT
+                    && event.payload["kind"] == crate::agent::AGENT_AUTH_REQUIRED_FAILURE_KIND
+            })
+            .count();
+        assert_eq!(auth_incidents, 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event.typ == workflow_events::WORKER_ATTEMPT_FINISHED
+                        && event.payload["launch_id"] == ledger.launch_id
+                        && event.payload["state"] == "failed"
+                })
+                .count(),
+            1
+        );
         Ok(())
     }
 
@@ -12509,7 +13741,7 @@ KHAZAD_TEST_EVENT
         let mut permissions = fs::metadata(&fake_pi)?.permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&fake_pi, permissions)?;
-        let _child_binary_guard = TestChildBinaryGuard::install(fake_pi.clone());
+        let _child_binary_guard = TestChildBinaryGuard::install(test_khazad_binary()?);
 
         let cockpit_fixture = tempfile::tempdir()?;
         let _cockpit_guard = if fail_herdr_before_pi {
@@ -12656,16 +13888,25 @@ KHAZAD_TEST_EVENT
         fs::write(&release, b"release\n")?;
         let wrapper_artifacts = artifacts.pi_wrapper_artifacts_for_output_path(&output_path)?;
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !wrapper_artifacts.exit_path.exists() && Instant::now() < deadline {
+        // EXIT is published before the wrapper's final finished STATUS. Poll
+        // the same recoverability predicate a restarted manager observes.
+        let recovered = loop {
+            if let Some(data) =
+                crate::agent::recover_pi_wrapper_result_artifact(&recovery_job, &wrapper_artifacts)?
+            {
+                break Some(data);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
             thread::sleep(Duration::from_millis(20));
-        }
+        };
         assert!(
             wrapper_artifacts.exit_path.exists(),
             "orphaned direct wrapper did not finish after release"
         );
         assert!(
-            crate::agent::recover_pi_wrapper_result_artifact(&recovery_job, &wrapper_artifacts)?
-                .is_some(),
+            recovered.is_some(),
             "terminal direct wrapper stdout was not recoverable"
         );
         assert!(
@@ -12937,6 +14178,18 @@ KHAZAD_TEST_EVENT
             usize::from(recovered_kind == "slice-repair")
         );
         Ok(())
+    }
+
+    fn test_khazad_binary() -> Result<PathBuf> {
+        let path = std::env::current_exe()?
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| anyhow::anyhow!("resolve test khazad-doom binary directory"))?
+            .join("khazad-doom");
+        if !path.is_file() {
+            anyhow::bail!("missing test child binary {path:?}");
+        }
+        Ok(path)
     }
 
     struct TestChildBinaryGuard;

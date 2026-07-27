@@ -2251,6 +2251,38 @@ mod tests {
             .read_config()
             .expect_err("hard maximum must bound canonical Pi journal storage");
         assert!(format!("{error:#}").contains("pi_event_journal_max_bytes"));
+
+        super::write_json(
+            store.config_path(),
+            &serde_json::json!({
+                "runtime": {
+                    "pi_event_journal_max_bytes": 0
+                }
+            }),
+        )
+        .unwrap();
+        let error = store
+            .read_config()
+            .expect_err("zero cannot disable the canonical Pi journal budget");
+        assert!(format!("{error:#}").contains("pi_event_journal_max_bytes"));
+
+        super::write_json(
+            store.config_path(),
+            &serde_json::json!({
+                "runtime": {
+                    "pi_event_journal_max_bytes": crate::domain::MAX_PI_EVENT_JOURNAL_BYTES
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .read_config()
+                .unwrap()
+                .runtime
+                .pi_event_journal_max_bytes,
+            crate::domain::MAX_PI_EVENT_JOURNAL_BYTES
+        );
     }
 
     #[test]
