@@ -7891,6 +7891,10 @@ impl Manager {
             Err(err) => {
                 let launch_failure =
                     self.classify_runner_launch_failure(err.as_ref(), request.runner_metadata);
+                let runner_failure_kind = err
+                    .downcast_ref::<RunnerError>()
+                    .map(RunnerError::failure_kind)
+                    .unwrap_or_default();
                 *request.last_failure = launch_failure
                     .as_ref()
                     .map(|failure| failure.summary.clone())
@@ -7943,8 +7947,10 @@ impl Manager {
                         secondary_failures: (*request.secondary_failures).clone(),
                         failure_kind: launch_failure
                             .as_ref()
-                            .map(|failure| failure.failure_kind.clone())
-                            .unwrap_or_default(),
+                            .map(|failure| failure.failure_kind.as_str())
+                            .filter(|kind| !kind.is_empty())
+                            .unwrap_or(runner_failure_kind)
+                            .to_string(),
                         retryable: launch_failure.as_ref().map(|failure| failure.retryable),
                         operator_action_required: launch_failure
                             .as_ref()
@@ -11755,8 +11761,8 @@ mod tests {
         worker_attempt_retry_disposition, wrapper_collection_terminal_source,
     };
     use crate::agent::{
-        CancellationToken, Job, PiCommandSpec, PiRunner, ResultData, Runner, RunnerEvent,
-        RunnerEventSink, RunnerMetadata, Usage,
+        CancellationToken, Job, PiCommandSpec, PiRunner, ResultData, Runner, RunnerError,
+        RunnerEvent, RunnerEventSink, RunnerMetadata, RunnerTranscript, Usage,
     };
     use crate::artifact::{self, Store as ArtifactStore};
     use crate::domain::{
@@ -11996,6 +12002,35 @@ mod tests {
 
         fn name(&self) -> &str {
             "fake"
+        }
+    }
+
+    #[derive(Default)]
+    struct WorkerOutputLimitRunner {
+        calls: AtomicUsize,
+    }
+
+    impl Runner for WorkerOutputLimitRunner {
+        fn run(
+            &self,
+            _job: Job,
+            cancel: CancellationToken,
+            _events: Option<RunnerEventSink>,
+        ) -> Result<ResultData> {
+            if cancel.is_cancelled() {
+                anyhow::bail!("cancelled");
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(RunnerError::with_failure_kind(
+                "deterministic Pi event journal overflow",
+                RunnerTranscript::default(),
+                crate::pi_event_journal::WORKER_OUTPUT_LIMIT_FAILURE_KIND,
+            )
+            .into())
+        }
+
+        fn name(&self) -> &str {
+            "worker-output-limit-test"
         }
     }
 
@@ -12259,6 +12294,10 @@ if [ "${1-}" = "__khazad_atomic_json_write_v1" ]; then
   mv "$temporary" "$target"
   exit 0
 fi
+if [ "${1-}" = "__pi-event-relay" ]; then
+  cat
+  exit $?
+fi
 printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"{\"status\":\"complete\",\"summary\":\"direct wrapper result\"}"}]}]}'
 "#,
         )?;
@@ -12453,6 +12492,10 @@ if [ "${{1-}}" = "__khazad_atomic_json_write_v1" ]; then
   cat > "$temporary"
   mv "$temporary" "$target"
   exit 0
+fi
+if [ "${{1-}}" = "__pi-event-relay" ]; then
+  cat
+  exit $?
 fi
 while [ ! -f "$KHAZAD_TEST_RELEASE" ]; do
   sleep 0.02
@@ -22230,6 +22273,127 @@ fail("unsupported", "unsupported command: " + " ".join(args))
                 .output_path(&run.id, "slice-002.merge-conflict.json")
                 .exists()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_output_limit_exceeded_remains_an_ordinary_worker_attempt_failure() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let store = ArtifactStore::new(repo.path());
+        store.ensure_layout()?;
+        artifact::write_json(
+            store.slices_dir().join("slice-001.json"),
+            &slice("slice-001"),
+        )?;
+        gitutil::run(repo.path(), &["add", ".gitignore", ".workflow"])?;
+        gitutil::run(repo.path(), &["commit", "-m", "add output-limit slice"])?;
+
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().to_path_buf(),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let runner = Arc::new(WorkerOutputLimitRunner::default());
+        let manager = Manager::with_runner(paths, state.clone(), runner.clone());
+        let run = manager.start_run(StartOptions {
+            repo_path: repo.path().to_path_buf(),
+            slice_ids: vec!["slice-001".to_string()],
+            all: false,
+            agent: "fake".to_string(),
+            pi_bin: String::new(),
+            pi_args: Vec::new(),
+            native_pi_tui_worker: false,
+            parallelism: 1,
+            allow_dirty: false,
+            origin_notification_target: String::new(),
+            mission_envelope: None,
+        })?;
+
+        let failed = wait_for_run(&state, &run.id)?;
+        assert_eq!(failed.status, RunStatus::Failed, "{}", failed.error);
+        assert_eq!(runner.calls.load(Ordering::SeqCst), MAX_WORKER_ATTEMPTS);
+
+        let launches = state.list_worker_attempt_ledger(&run.id, "slice-001")?;
+        assert_eq!(launches.len(), MAX_WORKER_ATTEMPTS);
+        assert!(launches.iter().all(|launch| {
+            launch.kind == "slice-worker"
+                && launch.state == "failed"
+                && launch.launched_at.is_some()
+                && launch.finished_at.is_some()
+        }));
+        assert_eq!(
+            launches
+                .iter()
+                .map(|launch| launch.launch_id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            launches.len()
+        );
+        assert_eq!(
+            launches
+                .iter()
+                .map(|launch| launch.output_stem.as_str())
+                .collect::<BTreeSet<_>>()
+                .len(),
+            launches.len()
+        );
+
+        let events = state.get_events(&run.id, 500)?;
+        let worker_errors = events
+            .iter()
+            .filter(|event| event.typ == workflow_events::WORKER_ERROR)
+            .collect::<Vec<_>>();
+        assert_eq!(worker_errors.len(), launches.len());
+        for (attempt, event) in worker_errors.iter().enumerate() {
+            assert_eq!(event.payload["attempt"], attempt + 1);
+            assert_eq!(
+                event.payload["failure_kind"],
+                crate::pi_event_journal::WORKER_OUTPUT_LIMIT_FAILURE_KIND
+            );
+            assert!(event.payload["retryable"].is_null());
+            assert!(event.payload["operator_action_required"].is_null());
+        }
+        assert!(!events.iter().any(|event| {
+            event.typ == workflow_events::RUN_INCIDENT
+                && (event.payload["operator_action_required"] == true
+                    || event.payload["failure_kind"] == "agent_auth_required"
+                    || event.payload["kind"] == "agent_auth_required")
+        }));
+        assert!(!events.iter().any(|event| {
+            event.typ == workflow_events::WORKER_ATTEMPT_FAILURE
+                || event.typ == workflow_events::WORKER_ENVELOPE_RETRY_SUCCEEDED
+                || event.typ == "slice_repair_completed"
+        }));
+        for launch in &launches {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| {
+                        event.typ == "worker_attempt_launched"
+                            && event.payload["launch_id"] == launch.launch_id
+                    })
+                    .count(),
+                1
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| {
+                        event.typ == "worker_attempt_finished"
+                            && event.payload["launch_id"] == launch.launch_id
+                            && event.payload["state"] == "failed"
+                    })
+                    .count(),
+                1
+            );
+            assert!(
+                store
+                    .output_path(&run.id, &format!("{}.failure.json", launch.output_stem))
+                    .is_file()
+            );
+        }
         Ok(())
     }
 

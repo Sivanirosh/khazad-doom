@@ -1428,6 +1428,183 @@ fn cockpit_direct_cli_override_beats_durable_herdr_config() -> TestResult {
 }
 
 #[test]
+fn direct_wrapper_journal_overflow_is_typed() -> TestResult {
+    let bin = binary_path();
+    let home = tempfile::tempdir()?;
+    let repo = tempfile::tempdir()?;
+    let fake_bin = tempfile::tempdir()?;
+    init_git_repo(repo.path())?;
+    let fake_pi = write_journal_overflow_fake_pi(fake_bin.path())?;
+    let guard = DaemonGuard::new(bin.clone(), home.path().to_path_buf());
+
+    kd_ok(&bin, home.path(), &["init", "--repo", path(repo.path())])?;
+    fs::write(
+        repo.path().join(".workflow/khazad.json"),
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({
+                "agent": "pi",
+                "cockpit": "direct",
+                "parallelism": 1,
+                "worker_attempt_timeout_seconds": 0,
+                "worker_termination_grace_seconds": 1,
+                "runtime": {
+                    "raw_output_spill": true,
+                    "pi_event_journal_max_bytes": 256
+                }
+            }))?
+        ),
+    )?;
+    write_slice(
+        repo.path(),
+        json!({
+            "id": "DIRECT-JOURNAL-OVERFLOW",
+            "title": "Typed direct wrapper journal overflow",
+            "goal": "Prove configured direct execution journals an intrinsic bounded failure.",
+            "acceptance": ["overflow is durably typed"]
+        }),
+    )?;
+    git(repo.path(), &["add", ".gitignore", ".workflow"])?;
+    git(
+        repo.path(),
+        &["commit", "-m", "add direct journal overflow slice"],
+    )?;
+
+    let started_at = Instant::now();
+    let started = kd_ok(
+        &bin,
+        home.path(),
+        &[
+            "run",
+            "--repo",
+            path(repo.path()),
+            "--agent",
+            "pi",
+            "--pi-bin",
+            path(&fake_pi),
+            "--cockpit",
+            "direct",
+            "--all",
+        ],
+    )?;
+    let run_id = json_stdout(&started)?["run_id"]
+        .as_str()
+        .expect("run_id")
+        .to_string();
+    wait_for_terminal_status(&bin, home.path(), &run_id, "failed")?;
+    assert!(
+        started_at.elapsed() < Duration::from_secs(20),
+        "journal overflow did not terminate within the bounded wrapper grace"
+    );
+    let failed = json_stdout(&kd_ok(
+        &bin,
+        home.path(),
+        &["status", "--run", &run_id, "--events-limit", "1000"],
+    )?)?;
+
+    let attempts = failed["worker_attempts"]
+        .as_array()
+        .expect("worker attempt history");
+    assert_eq!(attempts.len(), 3, "ordinary retry budget remains intact");
+    assert!(attempts.iter().all(|attempt| {
+        attempt["kind"] == "slice-worker"
+            && attempt["state"] == "failed"
+            && attempt["launched_at"].is_string()
+            && attempt["finished_at"].is_string()
+    }));
+    let launch_ids = attempts
+        .iter()
+        .filter_map(|attempt| attempt["launch_id"].as_i64())
+        .collect::<std::collections::BTreeSet<_>>();
+    let output_stems = attempts
+        .iter()
+        .filter_map(|attempt| attempt["output_stem"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(launch_ids.len(), attempts.len());
+    assert_eq!(output_stems.len(), attempts.len());
+
+    let output_dir = repo
+        .path()
+        .join(".workflow/runs")
+        .join(&run_id)
+        .join("outputs");
+    for stem in &output_stems {
+        let journal_path = output_dir.join(format!("{stem}.herdr.stdout.ndjson"));
+        let sidecar_path = output_dir.join(format!("{stem}.herdr.stdout.journal.json"));
+        let sidecar: Value = serde_json::from_slice(&fs::read(&sidecar_path)?)?;
+        assert_eq!(sidecar["output_limit_exceeded"], true);
+        assert_eq!(sidecar["output_limit_bytes"], 256);
+        assert_eq!(sidecar["source_lines"], 1);
+        assert_eq!(sidecar["stored_bytes"], 0);
+        assert_eq!(sidecar["stored_lines"], 0);
+        assert!(sidecar["source_bytes"].as_u64().unwrap_or_default() > 256);
+        assert_eq!(
+            fs::read(&journal_path)?,
+            b"",
+            "the oversized line must not be partially persisted"
+        );
+        assert!(
+            output_dir.join(format!("{stem}.failure.json")).is_file(),
+            "missing durable terminal failure artifact for {stem}"
+        );
+    }
+
+    let events = failed["events"].as_array().expect("durable events");
+    let worker_errors = events
+        .iter()
+        .filter(|event| event["type"] == "worker_error")
+        .collect::<Vec<_>>();
+    assert_eq!(worker_errors.len(), attempts.len());
+    assert!(worker_errors.iter().all(|event| {
+        event["payload"]["failure_kind"] == "worker_output_limit_exceeded"
+            && event["payload"]["retryable"].is_null()
+            && event["payload"]["operator_action_required"].is_null()
+    }));
+    assert!(!events.iter().any(|event| {
+        event["type"] == "invalid_worker_output"
+            || event["type"] == "worker_envelope_retry_succeeded"
+            || event["type"] == "slice_repair_completed"
+            || event["payload"]["repair_disposition"] == "targeted_slice_repair_pending"
+    }));
+    assert!(!events.iter().any(|event| {
+        event["type"] == "run_incident"
+            && (event["payload"]["operator_action_required"] == true
+                || event["payload"]["failure_kind"] == "agent_auth_required"
+                || event["payload"]["kind"] == "agent_auth_required"
+                || event["payload"]["failure_kind"]
+                    .as_str()
+                    .is_some_and(|kind| kind.contains("environment")))
+    }));
+    for attempt in attempts {
+        let launch_id = attempt["launch_id"].as_i64().expect("launch id");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event["type"] == "worker_attempt_launched"
+                        && event["payload"]["launch_id"] == launch_id
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event["type"] == "worker_attempt_finished"
+                        && event["payload"]["launch_id"] == launch_id
+                        && event["payload"]["state"] == "failed"
+                })
+                .count(),
+            1
+        );
+    }
+
+    guard.stop();
+    Ok(())
+}
+
+#[test]
 fn cockpit_herdr_failure_is_nonfatal_incident() -> TestResult {
     let bin = binary_path();
     let home = tempfile::tempdir()?;
@@ -5846,6 +6023,39 @@ def terminate(signum, frame):
 signal.signal(signal.SIGTERM, terminate)
 while True:
     time.sleep(0.1)
+"#,
+    )?;
+    let mut perms = fs::metadata(&path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&path, perms)?;
+    Ok(path)
+}
+
+fn write_journal_overflow_fake_pi(dir: &Path) -> TestResult<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join("pi");
+    fs::write(
+        &path,
+        r#"#!/usr/bin/env python3
+import json
+import signal
+import sys
+import time
+
+prompt = sys.stdin.read()
+if "Read this handoff JSON first:" not in prompt:
+    print(json.dumps({
+        "type": "agent_end",
+        "messages": [{
+            "role": "assistant",
+            "content": [{"type": "text", "text": "{\"status\":\"no-op\",\"summary\":\"contract probe\"}"}],
+        }],
+    }), flush=True)
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print(json.dumps({"type": "agent_end", "oversized_terminal_payload": "x" * 4096}), flush=True)
+time.sleep(30)
 "#,
     )?;
     let mut perms = fs::metadata(&path)?.permissions();
