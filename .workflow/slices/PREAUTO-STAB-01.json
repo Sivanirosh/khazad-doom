@@ -1,0 +1,62 @@
+{
+  "id": "PREAUTO-STAB-01",
+  "title": "Reconcile bounded Pi event journaling before Autoresearch",
+  "goal": "Semantically reconcile the complete bounded Pi event-journal behavior from commit b7b1b8a into checkpoint 7860aa1, preserving every intervening remediation contract and establishing a reviewed release-quality prerequisite for finite Autoresearch V1.",
+  "status": "open",
+  "areas": [
+    ".workflow/khazad.json",
+    "README.md",
+    "docs/workflow-invariants.md",
+    "src/agent.rs",
+    "src/artifact.rs",
+    "src/domain.rs",
+    "src/main.rs",
+    "src/pi_contract.rs",
+    "src/pi_event_journal.rs",
+    "src/workflow/manager.rs",
+    "tests/daemon_integration.rs"
+  ],
+  "acceptance": [
+    "Direct Pi and Herdr-wrapper execution use one canonical append-only bounded Pi JSON event journal: only cumulative message_update snapshots are removed, while ordered deltas, terminal events, unknown events, malformed lines, and final unterminated input remain preserved.",
+    "The daemon records deterministic source/stored byte and line counts, SHA-256 identities, compaction counts, bytes saved, compaction version, the configured limit, and whether the limit was exceeded; the default limit is 64 MiB, validation rejects zero and values above the 1 GiB hard maximum, and source accounting—not compacted size—drives truncation diagnostics.",
+    "Direct and wrapper overflow terminates and reaps the supervised process group within the configured grace, never partially writes the over-limit line, and propagates the typed worker_output_limit_exceeded failure from daemon-owned in-process statistics or the atomic wrapper sidecar rather than forgeable stderr text.",
+    "The current structured command-supervisor protocol, strict Worker/Repair result schema and hash checks, child-binary resolution, wrapper crash recovery, launch certainty, cancellation, environment classification, retry accounting, immutable launch identity, and result-contract metadata remain intact.",
+    "A manager-level test proves worker_output_limit_exceeded reaches durable WorkerErrorPayload evidence without becoming an auth/operator-environment incident, envelope retry, targeted repair, or duplicate attempt; a daemon integration test exercises the current manager-owned direct-wrapper route.",
+    "The implementation diff after this operator-authored Slice contract is limited to the eleven listed areas, contains no change to this Slice contract, contains no Autoresearch runtime behavior, and contains no .codegraph, .pi-subagents, context.md, memory, installed-runtime, run-output, target, or dist artifact.",
+    "Focused journal, direct, wrapper, manager, restart, command-supervisor, conformance, confinement, daemon-integration, Rust, Node, formatting, clippy, package, slice-validation, and roadmap-truth checks pass from the exact candidate commit.",
+    "Independent semantic and validation reviewers confirm the five overlapping sibling changes preserve both event-journal behavior and checkpoint remediation behavior with no blocker."
+  ],
+  "must_ask_if": [
+    "Any production or test file outside the eleven listed areas is required, including a modification to this operator-authored Slice contract.",
+    "A conflict resolution would weaken bounded journaling, process-group cleanup, strict result contracts, restart recovery, launch certainty, typed environment handling, retry accounting, or daemon-owned lifecycle truth.",
+    "The implementation would enforce the journal limit when raw_output_spill is disabled, change retryability/operator-action policy, install or restart a daemon, publish or tag a release, or add any Autoresearch behavior.",
+    "The exact b7b1b8a behavior cannot be semantically reconciled with checkpoint 7860aa1 without an authority or product-policy decision."
+  ],
+  "verify": [
+    "cargo test pi_event_journal::tests -- --test-threads=1",
+    "cargo test direct_pi_event_journal -- --test-threads=1",
+    "cargo test wrapper_relay -- --test-threads=1",
+    "cargo test herdr_wrapper_routes_pi_stdout_through_the_canonical_event_relay -- --test-threads=1",
+    "cargo test worker_output_limit_exceeded -- --test-threads=1",
+    "cargo test --test daemon_integration direct_wrapper_journal_overflow_is_typed -- --exact --test-threads=1",
+    "cargo test configured_direct_pi_uses_durable_wrapper_ownership -- --test-threads=1",
+    "cargo test configured_direct_crash_blocks_relaunch_then_replays_published_result -- --test-threads=1",
+    "cargo test operator_environment_fix_resumes_retained_candidate_without_worker_retry -- --test-threads=1",
+    "cargo test worker_attempt_failure_sequence_uses_envelope_retry_and_targeted_repair -- --test-threads=1",
+    "cargo fmt --all -- --check",
+    "cargo test --all-targets --all-features",
+    "cargo check --all-targets --all-features",
+    "cargo clippy --all-targets --all-features -- -D warnings",
+    "tests/fixtures/contracts/generate --check",
+    "npm run check:extension",
+    "npm test",
+    "cargo run --quiet -- slices validate --repo .",
+    "scripts/roadmap-truth-check . docs/roadmap/auto-frontier/00-matrix.md",
+    "bash -n scripts/install.sh scripts/package.sh tests/fixtures/contracts/generate",
+    "scripts/package.sh",
+    "git diff --check",
+    "python3 -c 'import subprocess; allowed={\".workflow/khazad.json\",\"README.md\",\"docs/workflow-invariants.md\",\"src/agent.rs\",\"src/artifact.rs\",\"src/domain.rs\",\"src/main.rs\",\"src/pi_contract.rs\",\"src/pi_event_journal.rs\",\"src/workflow/manager.rs\",\"tests/daemon_integration.rs\"}; run=lambda *args: subprocess.check_output([\"git\",*args], text=True).splitlines(); paths=set(run(\"diff\",\"--name-only\")+run(\"diff\",\"--cached\",\"--name-only\")+run(\"ls-files\",\"--others\",\"--exclude-standard\")); bad=sorted(p for p in paths if p not in allowed and p != \"context.md\" and not p.startswith((\".codegraph/\",\".pi-subagents/\"))); assert not bad, f\"unauthorized paths: {bad}\"'"
+  ],
+  "verify_profile": "full",
+  "verify_timeout_seconds": 3600
+}
