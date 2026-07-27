@@ -8,7 +8,9 @@ use crate::state::Store as StateStore;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use serde_json::{Value, json};
+use std::error::Error;
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -19,6 +21,9 @@ use std::time::{Duration, Instant};
 pub(crate) const RUN_STATUS_FEED_PANE: &str = "Dashboard";
 const WORKER_REGION_PLACEHOLDER_PANE: &str = "Worker region (pending)";
 const COCKPIT_LAYOUT_MAX_WORKERS: usize = 4;
+const COCKPIT_LAYOUT_MAX_WORKER_TABS: usize = 4;
+const COCKPIT_LAYOUT_MAX_RETAINED_WORKER_PANES: usize =
+    COCKPIT_LAYOUT_MAX_WORKERS * COCKPIT_LAYOUT_MAX_WORKER_TABS;
 const COCKPIT_LAYOUT_WORKER_REGION_RATIO: &str = "0.68";
 const COCKPIT_LAYOUT_WORKER_SPLIT_RATIO: &str = "0.50";
 const COCKPIT_MODE_TRANSPORT_PREFIX: &str = "__khazad_cockpit_mode=";
@@ -29,6 +34,28 @@ const ATTENTION_PAYLOAD_SCHEMA_VERSION: u64 = 1;
 const ATTENTION_DELIVERY_ADAPTER: &str = "herdr";
 const ATTENTION_DELIVERY_SURFACE: &str = "agent_send";
 static HERDR_LAYOUT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DEFAULT_HERDR_BIN: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_DEFAULT_COCKPIT_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_default_herdr_bin(bin: Option<PathBuf>) {
+    TEST_DEFAULT_HERDR_BIN.with(|value| *value.borrow_mut() = bin);
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_default_cockpit_enabled(enabled: bool) {
+    TEST_DEFAULT_COCKPIT_ENABLED.with(|value| value.set(enabled));
+}
+
+#[cfg(test)]
+fn test_default_cockpit_enabled() -> bool {
+    TEST_DEFAULT_COCKPIT_ENABLED.with(std::cell::Cell::get)
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct CockpitRunRequest {
@@ -64,6 +91,12 @@ pub(crate) struct CockpitPaneRequest {
     pub env: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CockpitRetainedWorkerPane {
+    pub pane_id: String,
+    pub slot_name: String,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CockpitWorkerPaneRequest {
     pub run_id: String,
@@ -73,6 +106,7 @@ pub(crate) struct CockpitWorkerPaneRequest {
     pub command: String,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
+    pub retained_worker_panes: Vec<CockpitRetainedWorkerPane>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +119,7 @@ pub(crate) struct CockpitTuiWorkerRequest {
     pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
+    pub retained_worker_panes: Vec<CockpitRetainedWorkerPane>,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +171,8 @@ pub(crate) struct CockpitWorkerSlot {
     pub name: String,
     pub region: String,
     pub split: Option<CockpitWorkerSplit>,
+    tab_id: Option<String>,
+    retained_worker_panes: Vec<CockpitRetainedWorkerPane>,
 }
 
 impl CockpitWorkerSlot {
@@ -158,7 +195,7 @@ impl CockpitLayoutPlanner {
     pub fn plan(&self, worker_count: usize) -> Result<CockpitLayoutPlan> {
         if !(1..=COCKPIT_LAYOUT_MAX_WORKERS).contains(&worker_count) {
             bail!(
-                "cockpit layout v2 supports 1-{COCKPIT_LAYOUT_MAX_WORKERS} workers, got {worker_count}"
+                "cockpit layout v2 supports 1-{COCKPIT_LAYOUT_MAX_WORKERS} workers per tab, got {worker_count}"
             );
         }
 
@@ -167,6 +204,8 @@ impl CockpitLayoutPlanner {
             name: "worker-1".to_string(),
             region: "left-worker-region".to_string(),
             split: None,
+            tab_id: None,
+            retained_worker_panes: Vec::new(),
         }];
         if worker_count >= 2 {
             worker_slots.push(CockpitWorkerSlot {
@@ -178,6 +217,8 @@ impl CockpitLayoutPlanner {
                     direction: CockpitLayoutDirection::Right,
                     ratio: COCKPIT_LAYOUT_WORKER_SPLIT_RATIO.to_string(),
                 }),
+                tab_id: None,
+                retained_worker_panes: Vec::new(),
             });
         }
         if worker_count >= 3 {
@@ -190,6 +231,8 @@ impl CockpitLayoutPlanner {
                     direction: CockpitLayoutDirection::Down,
                     ratio: COCKPIT_LAYOUT_WORKER_SPLIT_RATIO.to_string(),
                 }),
+                tab_id: None,
+                retained_worker_panes: Vec::new(),
             });
         }
         if worker_count >= 4 {
@@ -202,6 +245,8 @@ impl CockpitLayoutPlanner {
                     direction: CockpitLayoutDirection::Down,
                     ratio: COCKPIT_LAYOUT_WORKER_SPLIT_RATIO.to_string(),
                 }),
+                tab_id: None,
+                retained_worker_panes: Vec::new(),
             });
         }
 
@@ -233,6 +278,29 @@ pub(crate) struct CockpitLayoutInspection {
 }
 
 impl CockpitLayoutInspection {
+    fn with_retained_worker_panes(
+        mut self,
+        retained_worker_panes: &[CockpitRetainedWorkerPane],
+    ) -> Self {
+        for retained in retained_worker_panes {
+            let valid_slot = (1..=COCKPIT_LAYOUT_MAX_WORKERS)
+                .any(|index| retained.slot_name == format!("worker-{index}"));
+            if !valid_slot {
+                continue;
+            }
+            if let Some(pane) = self
+                .panes
+                .iter_mut()
+                .find(|pane| pane.id == retained.pane_id)
+            {
+                // Durable daemon identity is authoritative for capacity and
+                // placement. Herdr labels remain mutable presentation state.
+                pane.label = format!("{}: durable cockpit resource", retained.slot_name);
+            }
+        }
+        self
+    }
+
     fn dashboard_pane_id(&self) -> Option<&str> {
         self.panes
             .iter()
@@ -254,12 +322,33 @@ impl CockpitLayoutInspection {
             .map(|pane| pane.id.as_str())
     }
 
-    fn worker_slot_count(&self) -> usize {
-        self.panes
-            .iter()
-            .filter_map(|pane| worker_slot_index_from_label(&pane.label))
-            .max()
-            .unwrap_or(0)
+    fn next_worker_slot_index(&self) -> usize {
+        (1..=COCKPIT_LAYOUT_MAX_WORKERS)
+            .find(|index| {
+                self.worker_slot_pane_id(&format!("worker-{index}"))
+                    .is_none()
+            })
+            .unwrap_or(COCKPIT_LAYOUT_MAX_WORKERS + 1)
+    }
+
+    fn worker_tab_ids(&self) -> Vec<&str> {
+        let mut tab_ids = Vec::new();
+        for pane in &self.panes {
+            let is_worker_pane = pane.label == WORKER_REGION_PLACEHOLDER_PANE
+                || (1..=COCKPIT_LAYOUT_MAX_WORKERS)
+                    .any(|index| pane.label.starts_with(&format!("worker-{index}: ")));
+            if is_worker_pane && !pane.tab_id.is_empty() && !tab_ids.contains(&pane.tab_id.as_str())
+            {
+                tab_ids.push(pane.tab_id.as_str());
+            }
+        }
+        tab_ids
+    }
+
+    fn selected_tab_id(&self) -> Option<&str> {
+        self.root_pane_id
+            .as_deref()
+            .and_then(|pane_id| self.tab_id_for_pane(pane_id))
     }
 
     fn worker_slot_pane_id(&self, slot_name: &str) -> Option<&str> {
@@ -340,12 +429,6 @@ pub(crate) struct CockpitWorkerPlacement {
     pub pane_label: String,
 }
 
-fn worker_slot_index_from_label(label: &str) -> Option<usize> {
-    let rest = label.strip_prefix("worker-")?;
-    let (index, _) = rest.split_once(':')?;
-    index.parse().ok()
-}
-
 fn pane_command_with_env(request: &CockpitPaneRequest) -> String {
     if request.env.is_empty() {
         return request.command.clone();
@@ -393,6 +476,7 @@ pub(crate) struct CockpitWorkerOpened {
     pub slot_name: String,
     pub slot_index: usize,
     pub slot_region: String,
+    pub stale_retained_pane_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -413,6 +497,8 @@ pub(crate) struct CockpitTuiWorkerOpened {
     pub slot_name: String,
     pub slot_index: usize,
     pub slot_region: String,
+    pub warnings: Vec<String>,
+    pub stale_retained_pane_ids: Vec<String>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -420,6 +506,24 @@ pub(crate) struct CockpitTuiWorkerOpened {
 pub(crate) enum CockpitTuiWorkerLaunch {
     Opened(CockpitTuiWorkerOpened),
     SkippedDirect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CockpitWorkerLaunchError {
+    DefinitelyNotStarted(CockpitUnavailable),
+    StartUncertain(CockpitUnavailable),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CockpitTuiWorkerLaunchError {
+    DefinitelyNotStarted(CockpitUnavailable),
+    StartUncertain(CockpitUnavailable),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CockpitResourceReconciliation {
+    Closed { pane_id: String },
+    Absent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -455,6 +559,21 @@ impl CockpitUnavailable {
             remediation: "Install a usable herdr binary, or run with --cockpit direct to suppress cockpit attempts. Khazad-Doom continues to use daemon state, status, watch, monitor, verification, merge, and handoff as the source of truth.".to_string(),
         }
     }
+}
+
+#[derive(Debug)]
+struct CockpitBeforePiLaunchError(String);
+
+impl fmt::Display for CockpitBeforePiLaunchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for CockpitBeforePiLaunchError {}
+
+fn before_pi<T>(result: Result<T>) -> Result<T> {
+    result.map_err(|err| CockpitBeforePiLaunchError(err.to_string()).into())
 }
 
 #[allow(dead_code)]
@@ -519,6 +638,17 @@ pub(crate) trait CockpitAdapter {
             "{} adapter does not support cockpit layout inspection",
             self.name()
         )
+    }
+
+    fn prepare_worker_layout(
+        &self,
+        workspace: &CockpitWorkspaceRef,
+        _cwd: &Path,
+        retained_worker_panes: &[CockpitRetainedWorkerPane],
+    ) -> Result<CockpitLayoutInspection> {
+        Ok(self
+            .inspect_layout(workspace)?
+            .with_retained_worker_panes(retained_worker_panes))
     }
 
     fn ensure_dashboard_pane(
@@ -694,16 +824,39 @@ impl<A: CockpitAdapter> Cockpit<A> {
         let _layout_guard = herdr_layout_lock()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let workspace = self.adapter.ensure_run_workspace(run_request)?;
-        let inspection = self.adapter.inspect_layout(&workspace)?;
-        let plan = CockpitLayoutPlanner.plan(inspection.worker_slot_count() + 1)?;
+        let workspace = before_pi(self.adapter.ensure_run_workspace(run_request))?;
+        let dashboard_plan = before_pi(CockpitLayoutPlanner.plan(1))?;
         let dashboard = self.dashboard_pane_request(run_request);
-        self.adapter
-            .ensure_dashboard_pane(&workspace, &plan.dashboard, &dashboard)?;
-        let slot = plan
-            .worker_slots
-            .last()
-            .ok_or_else(|| anyhow!("cockpit layout plan omitted worker slot"))?;
+        before_pi(self.adapter.ensure_dashboard_pane(
+            &workspace,
+            &dashboard_plan.dashboard,
+            &dashboard,
+        ))?;
+        let inspection = before_pi(self.adapter.prepare_worker_layout(
+            &workspace,
+            &worker_request.cwd,
+            &worker_request.retained_worker_panes,
+        ))?;
+        let stale_retained_pane_ids = worker_request
+            .retained_worker_panes
+            .iter()
+            .filter(|retained| {
+                !inspection
+                    .panes
+                    .iter()
+                    .any(|pane| pane.id == retained.pane_id)
+            })
+            .map(|retained| retained.pane_id.clone())
+            .collect();
+        let plan = before_pi(CockpitLayoutPlanner.plan(inspection.next_worker_slot_index()))?;
+        let mut slot = before_pi(
+            plan.worker_slots
+                .last()
+                .cloned()
+                .ok_or_else(|| anyhow!("cockpit layout plan omitted worker slot")),
+        )?;
+        slot.tab_id = inspection.selected_tab_id().map(str::to_string);
+        slot.retained_worker_panes = worker_request.retained_worker_panes.clone();
         let pane = CockpitPaneRequest {
             label: worker_launch_pane_label(
                 &worker_request.run_id,
@@ -716,11 +869,13 @@ impl<A: CockpitAdapter> Cockpit<A> {
             env: worker_request.env.clone(),
         };
         let stable_label = slot.pane_label(&pane.label);
-        self.adapter
-            .cleanup_placeholder_root_pane(&workspace, slot, &stable_label)?;
+        before_pi(
+            self.adapter
+                .cleanup_placeholder_root_pane(&workspace, &slot, &stable_label),
+        )?;
         let placement = self
             .adapter
-            .place_worker_slot_pane(&workspace, &plan, slot, &pane)?;
+            .place_worker_slot_pane(&workspace, &plan, &slot, &pane)?;
         Ok(CockpitWorkerLaunch::Opened(CockpitWorkerOpened {
             adapter: self.adapter.name().to_string(),
             mode: self.mode,
@@ -730,6 +885,7 @@ impl<A: CockpitAdapter> Cockpit<A> {
             slot_name: placement.slot_name,
             slot_index: placement.slot_index,
             slot_region: placement.slot_region,
+            stale_retained_pane_ids,
         }))
     }
 
@@ -744,21 +900,48 @@ impl<A: CockpitAdapter> Cockpit<A> {
         let _layout_guard = herdr_layout_lock()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let workspace = self.adapter.ensure_run_workspace(run_request)?;
-        let inspection = self.adapter.inspect_layout(&workspace)?;
-        let plan = CockpitLayoutPlanner.plan(inspection.worker_slot_count() + 1)?;
+        let workspace = before_pi(self.adapter.ensure_run_workspace(run_request))?;
+        let dashboard_plan = before_pi(CockpitLayoutPlanner.plan(1))?;
         let dashboard = self.dashboard_pane_request(run_request);
-        self.adapter
-            .ensure_dashboard_pane(&workspace, &plan.dashboard, &dashboard)?;
-        let slot = plan
-            .worker_slots
-            .last()
-            .ok_or_else(|| anyhow!("cockpit layout plan omitted TUI worker slot"))?;
-        let mut opened =
-            self.adapter
-                .start_tui_worker_agent_in_slot(&workspace, &plan, slot, worker_request)?;
+        before_pi(self.adapter.ensure_dashboard_pane(
+            &workspace,
+            &dashboard_plan.dashboard,
+            &dashboard,
+        ))?;
+        let inspection = before_pi(self.adapter.prepare_worker_layout(
+            &workspace,
+            &worker_request.cwd,
+            &worker_request.retained_worker_panes,
+        ))?;
+        let stale_retained_pane_ids = worker_request
+            .retained_worker_panes
+            .iter()
+            .filter(|retained| {
+                !inspection
+                    .panes
+                    .iter()
+                    .any(|pane| pane.id == retained.pane_id)
+            })
+            .map(|retained| retained.pane_id.clone())
+            .collect();
+        let plan = before_pi(CockpitLayoutPlanner.plan(inspection.next_worker_slot_index()))?;
+        let mut slot = before_pi(
+            plan.worker_slots
+                .last()
+                .cloned()
+                .ok_or_else(|| anyhow!("cockpit layout plan omitted TUI worker slot")),
+        )?;
+        slot.tab_id = inspection.selected_tab_id().map(str::to_string);
+        slot.retained_worker_panes = worker_request.retained_worker_panes.clone();
+        let mut opened = self.adapter.start_tui_worker_agent_in_slot(
+            &workspace,
+            &plan,
+            &slot,
+            worker_request,
+        )?;
         opened.mode = self.mode;
         opened.workspace_label = run_request.workspace_label.clone();
+        opened.stale_retained_pane_ids = stale_retained_pane_ids;
         Ok(CockpitTuiWorkerLaunch::Opened(opened))
     }
 
@@ -803,7 +986,9 @@ pub(crate) fn open_default_run_cockpit(
 ) -> std::result::Result<CockpitLaunch, CockpitUnavailable> {
     #[cfg(test)]
     // Unit tests should not open external Herdr workspaces; the integration smoke covers the real adapter.
-    if std::env::var("KHAZAD_UNIT_TEST_COCKPIT").ok().as_deref() != Some("1") {
+    if !test_default_cockpit_enabled()
+        && std::env::var("KHAZAD_UNIT_TEST_COCKPIT").ok().as_deref() != Some("1")
+    {
         return Ok(CockpitLaunch::SkippedDirect);
     }
     if mode == CockpitMode::Direct {
@@ -834,19 +1019,29 @@ pub(crate) fn open_default_worker_pane(
     mode: CockpitMode,
     khazad_home: &Path,
     worker_request: &CockpitWorkerPaneRequest,
-) -> std::result::Result<CockpitWorkerLaunch, CockpitUnavailable> {
+) -> std::result::Result<CockpitWorkerLaunch, CockpitWorkerLaunchError> {
     #[cfg(test)]
-    if std::env::var("KHAZAD_UNIT_TEST_COCKPIT").ok().as_deref() != Some("1") {
+    if !test_default_cockpit_enabled()
+        && std::env::var("KHAZAD_UNIT_TEST_COCKPIT").ok().as_deref() != Some("1")
+    {
         return Ok(CockpitWorkerLaunch::SkippedDirect);
     }
     if mode == CockpitMode::Direct {
         return Ok(CockpitWorkerLaunch::SkippedDirect);
     }
-    let adapter = HerdrCockpitAdapter::discover(mode)?;
+    let adapter = HerdrCockpitAdapter::discover(mode)
+        .map_err(CockpitWorkerLaunchError::DefinitelyNotStarted)?;
     let request = CockpitRunRequest::for_run(run, khazad_home);
     Cockpit::new(mode, adapter)
         .open_worker_pane(&request, worker_request)
-        .map_err(|err| CockpitUnavailable::new(mode, "herdr", err.to_string()))
+        .map_err(|err| {
+            let unavailable = CockpitUnavailable::new(mode, "herdr", err.to_string());
+            if err.is::<CockpitBeforePiLaunchError>() {
+                CockpitWorkerLaunchError::DefinitelyNotStarted(unavailable)
+            } else {
+                CockpitWorkerLaunchError::StartUncertain(unavailable)
+            }
+        })
 }
 
 pub(crate) fn open_default_tui_worker_agent(
@@ -854,19 +1049,29 @@ pub(crate) fn open_default_tui_worker_agent(
     mode: CockpitMode,
     khazad_home: &Path,
     worker_request: &CockpitTuiWorkerRequest,
-) -> std::result::Result<CockpitTuiWorkerLaunch, CockpitUnavailable> {
+) -> std::result::Result<CockpitTuiWorkerLaunch, CockpitTuiWorkerLaunchError> {
     #[cfg(test)]
-    if std::env::var("KHAZAD_UNIT_TEST_COCKPIT").ok().as_deref() != Some("1") {
+    if !test_default_cockpit_enabled()
+        && std::env::var("KHAZAD_UNIT_TEST_COCKPIT").ok().as_deref() != Some("1")
+    {
         return Ok(CockpitTuiWorkerLaunch::SkippedDirect);
     }
     if mode == CockpitMode::Direct {
         return Ok(CockpitTuiWorkerLaunch::SkippedDirect);
     }
-    let adapter = HerdrCockpitAdapter::discover(mode)?;
+    let adapter = HerdrCockpitAdapter::discover(mode)
+        .map_err(CockpitTuiWorkerLaunchError::DefinitelyNotStarted)?;
     let request = CockpitRunRequest::for_run(run, khazad_home);
     Cockpit::new(mode, adapter)
         .open_tui_worker_agent(&request, worker_request)
-        .map_err(|err| CockpitUnavailable::new(mode, "herdr", err.to_string()))
+        .map_err(|err| {
+            let unavailable = CockpitUnavailable::new(mode, "herdr", err.to_string());
+            if err.is::<CockpitBeforePiLaunchError>() {
+                CockpitTuiWorkerLaunchError::DefinitelyNotStarted(unavailable)
+            } else {
+                CockpitTuiWorkerLaunchError::StartUncertain(unavailable)
+            }
+        })
 }
 
 pub(crate) fn close_default_pane(pane_id: &str) -> std::result::Result<(), CockpitUnavailable> {
@@ -874,6 +1079,16 @@ pub(crate) fn close_default_pane(pane_id: &str) -> std::result::Result<(), Cockp
     let adapter = HerdrCockpitAdapter::discover(mode)?;
     Cockpit::new(mode, adapter)
         .close_pane(pane_id)
+        .map_err(|err| CockpitUnavailable::new(mode, "herdr", err.to_string()))
+}
+
+pub(crate) fn reconcile_default_tui_worker_agent(
+    agent_name: &str,
+) -> std::result::Result<CockpitResourceReconciliation, CockpitUnavailable> {
+    let mode = CockpitMode::Herdr;
+    let adapter = HerdrCockpitAdapter::discover(mode)?;
+    adapter
+        .reconcile_tui_worker_agent(agent_name)
         .map_err(|err| CockpitUnavailable::new(mode, "herdr", err.to_string()))
 }
 
@@ -1415,6 +1630,10 @@ struct HerdrTempTab {
 
 impl HerdrCockpitAdapter {
     fn discover(mode: CockpitMode) -> std::result::Result<Self, CockpitUnavailable> {
+        #[cfg(test)]
+        if let Some(bin) = TEST_DEFAULT_HERDR_BIN.with(|value| value.borrow().clone()) {
+            return Ok(Self { bin });
+        }
         let Some(bin) = find_executable_in_path("herdr") else {
             return Err(CockpitUnavailable::new(
                 mode,
@@ -1515,6 +1734,52 @@ impl HerdrCockpitAdapter {
             .map(|(anchor_id, _)| anchor_id)
     }
 
+    fn inspect_layout_in_tab(
+        &self,
+        workspace: &CockpitWorkspaceRef,
+        tab_id: Option<&str>,
+    ) -> Result<CockpitLayoutInspection> {
+        let mut last_pane_not_found = None;
+        for _ in 0..2 {
+            let panes = self
+                .pane_list(&workspace.id)?
+                .into_iter()
+                .filter(|pane| tab_id.is_none_or(|tab_id| pane.tab_id == tab_id))
+                .collect();
+            let (root_pane_id, panes) = self.select_live_layout_anchor(workspace, panes)?;
+            match self.run_json(&[
+                "pane".to_string(),
+                "layout".to_string(),
+                "--pane".to_string(),
+                root_pane_id.clone(),
+            ]) {
+                Ok(_) => {
+                    return Ok(CockpitLayoutInspection {
+                        root_pane_id: Some(root_pane_id),
+                        panes,
+                    });
+                }
+                Err(err) if is_herdr_pane_not_found_error(&err) => {
+                    last_pane_not_found = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_pane_not_found
+            .unwrap_or_else(|| anyhow!("cockpit layout inspection could not resolve a live pane")))
+    }
+
+    fn inspect_worker_slot_layout(
+        &self,
+        workspace: &CockpitWorkspaceRef,
+        slot: &CockpitWorkerSlot,
+    ) -> Result<CockpitLayoutInspection> {
+        Ok(self
+            .inspect_layout_in_tab(workspace, slot.tab_id.as_deref())?
+            .with_retained_worker_panes(&slot.retained_worker_panes))
+    }
+
     fn slot_one_target(
         &self,
         workspace: &CockpitWorkspaceRef,
@@ -1525,9 +1790,12 @@ impl HerdrCockpitAdapter {
         {
             pane_id
         } else {
-            inspection.dashboard_pane_id().ok_or_else(|| {
-                anyhow!("cockpit layout has no live pane available for TUI worker slot 1")
-            })?
+            inspection
+                .dashboard_pane_id()
+                .or_else(|| inspection.live_layout_anchor_pane_id(None))
+                .ok_or_else(|| {
+                    anyhow!("cockpit layout has no live pane available for TUI worker slot 1")
+                })?
         };
         let tab_id = inspection
             .tab_id_for_pane(pane_id)
@@ -1607,10 +1875,11 @@ impl HerdrCockpitAdapter {
         self.run_pane(pane_id, &pane_command_with_env(request))
     }
 
-    fn create_temp_tui_worker_tab(
+    fn create_tab(
         &self,
         workspace: &CockpitWorkspaceRef,
-        request: &CockpitTuiWorkerRequest,
+        cwd: &Path,
+        label: String,
     ) -> Result<HerdrTempTab> {
         let created = self.run_json(&[
             "tab".to_string(),
@@ -1618,9 +1887,9 @@ impl HerdrCockpitAdapter {
             "--workspace".to_string(),
             workspace.id.clone(),
             "--cwd".to_string(),
-            request.cwd.to_string_lossy().to_string(),
+            cwd.to_string_lossy().to_string(),
             "--label".to_string(),
-            format!("{} staging", request.name),
+            label,
             "--no-focus".to_string(),
         ])?;
         let tab_id = created
@@ -1637,6 +1906,14 @@ impl HerdrCockpitAdapter {
             tab_id,
             root_pane_id,
         })
+    }
+
+    fn create_temp_tui_worker_tab(
+        &self,
+        workspace: &CockpitWorkspaceRef,
+        request: &CockpitTuiWorkerRequest,
+    ) -> Result<HerdrTempTab> {
+        self.create_tab(workspace, &request.cwd, format!("{} staging", request.name))
     }
 
     fn start_tui_worker_agent_in_tab(
@@ -1702,7 +1979,53 @@ impl HerdrCockpitAdapter {
             slot_name: String::new(),
             slot_index: 0,
             slot_region: String::new(),
+            warnings: Vec::new(),
+            stale_retained_pane_ids: Vec::new(),
         })
+    }
+
+    fn reconcile_tui_worker_agent(
+        &self,
+        agent_name: &str,
+    ) -> Result<CockpitResourceReconciliation> {
+        let agent = match self.run_json(&[
+            "agent".to_string(),
+            "get".to_string(),
+            agent_name.to_string(),
+        ]) {
+            Ok(agent) => agent,
+            Err(err) if is_herdr_agent_not_found_error(&err) => {
+                return Ok(CockpitResourceReconciliation::Absent);
+            }
+            Err(err) => return Err(err),
+        };
+        let pane_id = agent
+            .pointer("/result/agent/pane_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("herdr agent get omitted result.agent.pane_id"))?;
+        let pane_id = pane_id.to_string();
+        match self.close_pane(&pane_id) {
+            Ok(()) => {
+                for _ in 0..HERDR_SPAWN_RETRY_ATTEMPTS {
+                    match self.run_json(&[
+                        "agent".to_string(),
+                        "get".to_string(),
+                        agent_name.to_string(),
+                    ]) {
+                        Err(err) if is_herdr_agent_not_found_error(&err) => {
+                            return Ok(CockpitResourceReconciliation::Closed { pane_id });
+                        }
+                        Ok(_) => thread::sleep(HERDR_SPAWN_RETRY_DELAY),
+                        Err(err) => return Err(err),
+                    }
+                }
+                bail!("Herdr pane {pane_id} closed but agent {agent_name} remained discoverable")
+            }
+            Err(err) if is_herdr_pane_not_found_error(&err) => {
+                Ok(CockpitResourceReconciliation::Absent)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn move_pane_to_slot(
@@ -1742,43 +2065,45 @@ impl HerdrCockpitAdapter {
             request.attempt,
             request.launch_id,
         ));
-        let inspection = self.inspect_layout(workspace)?;
-        let (target_pane_id, target_tab_id, direction, ratio, replaced_root) = if slot.index == 1 {
-            let target = self.slot_one_target(workspace, &inspection)?;
-            (
-                target.pane_id.clone(),
-                target.tab_id,
-                CockpitLayoutDirection::Down,
-                COCKPIT_LAYOUT_WORKER_SPLIT_RATIO.to_string(),
-                target.close_after_move.then_some(target.pane_id),
-            )
-        } else {
-            let split = slot
-                .split
-                .as_ref()
-                .ok_or_else(|| anyhow!("cockpit layout slot {} omitted split", slot.name))?;
-            let anchor_pane_id = inspection
-                .worker_slot_pane_id(&split.anchor_slot)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "cockpit layout slot {} could not find anchor {}",
-                        slot.name,
-                        split.anchor_slot
+        let ((target_pane_id, target_tab_id, direction, ratio, replaced_root), temp_tab) =
+            before_pi((|| {
+                let inspection = self.inspect_worker_slot_layout(workspace, slot)?;
+                let target = if slot.index == 1 {
+                    let target = self.slot_one_target(workspace, &inspection)?;
+                    (
+                        target.pane_id.clone(),
+                        target.tab_id,
+                        CockpitLayoutDirection::Down,
+                        COCKPIT_LAYOUT_WORKER_SPLIT_RATIO.to_string(),
+                        target.close_after_move.then_some(target.pane_id),
                     )
-                })?;
-            let target_tab_id = inspection
-                .tab_id_for_pane(anchor_pane_id)
-                .ok_or_else(|| anyhow!("cockpit layout anchor pane omitted tab id"))?;
-            (
-                anchor_pane_id.to_string(),
-                target_tab_id.to_string(),
-                split.direction,
-                split.ratio.clone(),
-                None,
-            )
-        };
-
-        let temp_tab = self.create_temp_tui_worker_tab(workspace, request)?;
+                } else {
+                    let split = slot.split.as_ref().ok_or_else(|| {
+                        anyhow!("cockpit layout slot {} omitted split", slot.name)
+                    })?;
+                    let anchor_pane_id = inspection
+                        .worker_slot_pane_id(&split.anchor_slot)
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "cockpit layout slot {} could not find anchor {}",
+                                slot.name,
+                                split.anchor_slot
+                            )
+                        })?;
+                    let target_tab_id = inspection
+                        .tab_id_for_pane(anchor_pane_id)
+                        .ok_or_else(|| anyhow!("cockpit layout anchor pane omitted tab id"))?;
+                    (
+                        anchor_pane_id.to_string(),
+                        target_tab_id.to_string(),
+                        split.direction,
+                        split.ratio.clone(),
+                        None,
+                    )
+                };
+                let temp_tab = self.create_temp_tui_worker_tab(workspace, request)?;
+                Ok((target, temp_tab))
+            })())?;
         let mut opened = match self.start_tui_worker_agent_in_tab(&temp_tab.tab_id, request) {
             Ok(opened) => opened,
             Err(err) => {
@@ -1787,6 +2112,10 @@ impl HerdrCockpitAdapter {
             }
         };
         let post_start_result = (|| -> Result<()> {
+            // Establish the stable slot marker while the pane is still in the
+            // staging tab. If a later move fails, both live inspection and the
+            // durable ready event still count the retained worker resource.
+            self.rename_pane(&opened.pane_id, &pane_label)?;
             self.move_pane_to_slot(
                 &opened.pane_id,
                 &target_tab_id,
@@ -1794,7 +2123,6 @@ impl HerdrCockpitAdapter {
                 direction,
                 &ratio,
             )?;
-            self.rename_pane(&opened.pane_id, &pane_label)?;
             if let Some(root_pane_id) = &replaced_root {
                 self.close_pane(root_pane_id)?;
             }
@@ -1802,9 +2130,13 @@ impl HerdrCockpitAdapter {
             Ok(())
         })();
         if let Err(err) = post_start_result {
-            self.close_pane_best_effort(&opened.pane_id);
+            // `agent start` already returned an identity. From this point Herdr
+            // placement, labels, and staging-tab cleanup are presentation only:
+            // preserve the running Pi worker and surface a durable warning.
             self.close_pane_best_effort(&temp_tab.root_pane_id);
-            return Err(err);
+            opened.warnings.push(format!(
+                "Herdr worker started but cockpit decoration was incomplete: {err}"
+            ));
         }
         opened.pane_label = pane_label;
         opened.slot_name = slot.name.clone();
@@ -1901,31 +2233,43 @@ impl CockpitAdapter for HerdrCockpitAdapter {
     }
 
     fn inspect_layout(&self, workspace: &CockpitWorkspaceRef) -> Result<CockpitLayoutInspection> {
-        let mut last_pane_not_found = None;
-        for _ in 0..2 {
-            let panes = self.pane_list(&workspace.id)?;
-            let (root_pane_id, panes) = self.select_live_layout_anchor(workspace, panes)?;
-            match self.run_json(&[
-                "pane".to_string(),
-                "layout".to_string(),
-                "--pane".to_string(),
-                root_pane_id.clone(),
-            ]) {
-                Ok(_) => {
-                    return Ok(CockpitLayoutInspection {
-                        root_pane_id: Some(root_pane_id),
-                        panes,
-                    });
-                }
-                Err(err) if is_herdr_pane_not_found_error(&err) => {
-                    last_pane_not_found = Some(err);
-                    continue;
-                }
-                Err(err) => return Err(err),
+        self.inspect_layout_in_tab(workspace, None)
+    }
+
+    fn prepare_worker_layout(
+        &self,
+        workspace: &CockpitWorkspaceRef,
+        cwd: &Path,
+        retained_worker_panes: &[CockpitRetainedWorkerPane],
+    ) -> Result<CockpitLayoutInspection> {
+        let inspection = self
+            .inspect_layout(workspace)?
+            .with_retained_worker_panes(retained_worker_panes);
+        let worker_tabs = inspection
+            .worker_tab_ids()
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        if worker_tabs.is_empty() {
+            return Ok(inspection);
+        }
+        for tab_id in &worker_tabs {
+            let worker_tab = self
+                .inspect_layout_in_tab(workspace, Some(tab_id))?
+                .with_retained_worker_panes(retained_worker_panes);
+            if worker_tab.next_worker_slot_index() <= COCKPIT_LAYOUT_MAX_WORKERS {
+                return Ok(worker_tab);
             }
         }
-        Err(last_pane_not_found
-            .unwrap_or_else(|| anyhow!("cockpit layout inspection could not resolve a live pane")))
+        if worker_tabs.len() >= COCKPIT_LAYOUT_MAX_WORKER_TABS {
+            bail!(
+                "cockpit retained-history bound reached ({COCKPIT_LAYOUT_MAX_WORKER_TABS} worker tabs / {COCKPIT_LAYOUT_MAX_RETAINED_WORKER_PANES} panes); refusing to create an unbounded tab before Pi starts"
+            );
+        }
+
+        let tab = self.create_tab(workspace, cwd, format!("Workers {}", worker_tabs.len() + 1))?;
+        self.rename_pane(&tab.root_pane_id, WORKER_REGION_PLACEHOLDER_PANE)?;
+        self.inspect_layout_in_tab(workspace, Some(&tab.tab_id))
     }
 
     fn ensure_dashboard_pane(
@@ -1975,7 +2319,7 @@ impl CockpitAdapter for HerdrCockpitAdapter {
     ) -> Result<CockpitWorkerPlacement> {
         let pane_label = slot.pane_label(&request.label);
         if slot.index == 1 {
-            let inspection = self.inspect_layout(workspace)?;
+            let inspection = before_pi(self.inspect_worker_slot_layout(workspace, slot))?;
             if let Some(root_pane_id) =
                 inspection.slot_one_reusable_pane_id(self.preferred_anchor_id(workspace))
             {
@@ -1989,15 +2333,20 @@ impl CockpitAdapter for HerdrCockpitAdapter {
                     pane_label,
                 });
             }
-            let dashboard_pane_id = inspection.dashboard_pane_id().ok_or_else(|| {
-                anyhow!("cockpit layout has no live pane available for worker slot 1")
-            })?;
-            let pane = self.split_pane(
-                dashboard_pane_id,
+            let anchor_pane_id = before_pi(
+                inspection
+                    .dashboard_pane_id()
+                    .or_else(|| inspection.live_layout_anchor_pane_id(None))
+                    .ok_or_else(|| {
+                        anyhow!("cockpit layout has no live pane available for worker slot 1")
+                    }),
+            )?;
+            let pane = before_pi(self.split_pane(
+                anchor_pane_id,
                 CockpitLayoutDirection::Down,
                 COCKPIT_LAYOUT_WORKER_SPLIT_RATIO,
                 request,
-            )?;
+            ))?;
             self.run_pane_request_with_label(&pane.id, &pane_label, request)?;
             return Ok(CockpitWorkerPlacement {
                 pane,
@@ -2008,21 +2357,25 @@ impl CockpitAdapter for HerdrCockpitAdapter {
             });
         }
 
-        let split = slot
-            .split
-            .as_ref()
-            .ok_or_else(|| anyhow!("cockpit layout slot {} omitted split", slot.name))?;
-        let inspection = self.inspect_layout(workspace)?;
-        let anchor_pane_id = inspection
-            .worker_slot_pane_id(&split.anchor_slot)
-            .ok_or_else(|| {
-                anyhow!(
-                    "cockpit layout slot {} could not find anchor {}",
-                    slot.name,
-                    split.anchor_slot
-                )
-            })?;
-        let pane = self.split_pane(anchor_pane_id, split.direction, &split.ratio, request)?;
+        let split = before_pi(
+            slot.split
+                .as_ref()
+                .ok_or_else(|| anyhow!("cockpit layout slot {} omitted split", slot.name)),
+        )?;
+        let inspection = before_pi(self.inspect_worker_slot_layout(workspace, slot))?;
+        let anchor_pane_id = before_pi(
+            inspection
+                .worker_slot_pane_id(&split.anchor_slot)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "cockpit layout slot {} could not find anchor {}",
+                        slot.name,
+                        split.anchor_slot
+                    )
+                }),
+        )?;
+        let pane =
+            before_pi(self.split_pane(anchor_pane_id, split.direction, &split.ratio, request))?;
         self.run_pane_request_with_label(&pane.id, &pane_label, request)?;
         Ok(CockpitWorkerPlacement {
             pane,
@@ -2044,7 +2397,10 @@ impl CockpitAdapter for HerdrCockpitAdapter {
         for _ in 0..2 {
             match self.start_tui_worker_agent_in_slot_once(workspace, slot, request) {
                 Ok(opened) => return Ok(opened),
-                Err(err) if is_herdr_pane_not_found_error(&err) => {
+                Err(err)
+                    if err.is::<CockpitBeforePiLaunchError>()
+                        && is_herdr_pane_not_found_error(&err) =>
+                {
                     last_pane_not_found = Some(err);
                     continue;
                 }
@@ -2238,6 +2594,12 @@ fn is_herdr_pane_not_found_error(err: &anyhow::Error) -> bool {
     message.contains("pane_not_found")
         || message.contains("target_pane_not_found")
         || message.contains("pane not found")
+}
+
+fn is_herdr_agent_not_found_error(err: &anyhow::Error) -> bool {
+    let message = err.to_string();
+    message.contains("agent_not_found")
+        || message.contains("agent target") && message.contains("not found")
 }
 
 fn herdr_layout_lock() -> &'static Mutex<()> {
@@ -2541,6 +2903,8 @@ mod tests {
                 slot_name: String::new(),
                 slot_index: 0,
                 slot_region: String::new(),
+                warnings: Vec::new(),
+                stale_retained_pane_ids: Vec::new(),
             })
         }
 
@@ -2582,6 +2946,8 @@ mod tests {
                 slot_name: slot.name.clone(),
                 slot_index: slot.index,
                 slot_region: slot.region.clone(),
+                warnings: Vec::new(),
+                stale_retained_pane_ids: Vec::new(),
             })
         }
 
@@ -2964,6 +3330,7 @@ sys.exit(1)
             &state_path,
             serde_json::json!({
                 "panes": panes,
+                "agents": {},
                 "next_pane": next_pane,
                 "next_tab": 2
             })
@@ -3031,14 +3398,25 @@ if args[:2] == ["tab", "create"]:
     ok({{"tab": {{"tab_id": tab_id}}, "root_pane": {{"pane_id": root_pane_id}}}})
 
 if args[:2] == ["agent", "start"]:
+    agent_name = args[2]
     tab_id = args[args.index("--tab") + 1]
     workspace_id = tab_id.split(":t", 1)[0]
     pane_id = next_pane(state, workspace_id)
     state["panes"].append({{"pane_id": pane_id, "workspace_id": workspace_id, "tab_id": tab_id, "label": ""}})
+    state["agents"][agent_name] = pane_id
     save(state)
     ok({{"agent": {{"pane_id": pane_id, "terminal_id": f"term-{{pane_id}}"}}}})
 
+if args[:2] == ["agent", "get"]:
+    agent_name = args[2]
+    pane_id = state["agents"].get(agent_name)
+    if pane_id is None or pane(state, pane_id) is None:
+        fail("agent_not_found", f"agent target {{agent_name}} not found")
+    ok({{"agent": {{"pane_id": pane_id, "terminal_id": f"term-{{pane_id}}"}}}})
+
 if args[:2] == ["pane", "move"]:
+    if state.get("fail_move"):
+        fail("forced_move_failure", "forced pane move failure")
     pane_id = args[2]
     moved = pane(state, pane_id)
     target = pane(state, args[args.index("--target-pane") + 1])
@@ -3063,6 +3441,7 @@ if args[:2] == ["pane", "close"]:
     if pane(state, pane_id) is None:
         fail("pane_not_found", "pane not found")
     state["panes"] = [p for p in state["panes"] if p["pane_id"] != pane_id]
+    state["agents"] = {{name: value for name, value in state["agents"].items() if value != pane_id}}
     save(state)
     ok({{"closed": pane_id}})
 
@@ -3094,6 +3473,7 @@ fail("unsupported", "unsupported fake herdr command: " + " ".join(args))
             argv: vec!["pi".to_string(), format!("@{slice_id}.md")],
             cwd: PathBuf::from("/repo/worker"),
             env: Vec::new(),
+            retained_worker_panes: Vec::new(),
         }
     }
 
@@ -3135,6 +3515,254 @@ fail("unsupported", "unsupported fake herdr command: " + " ".join(args))
             second.pane_label,
             "worker-2: Worker kd-run/SLICE-2 attempt 1"
         );
+    }
+
+    #[test]
+    fn tui_fifth_worker_opens_a_second_four_worker_tab() {
+        let (dir, adapter) = fake_herdr_fixture(
+            serde_json::json!([
+                {"pane_id":"w1:p1","workspace_id":"w1","tab_id":"w1:t1","label":"worker-1: Worker kd-run/SLICE-1 attempt 1"},
+                {"pane_id":"w1:p2","workspace_id":"w1","tab_id":"w1:t1","label":RUN_STATUS_FEED_PANE},
+                {"pane_id":"w1:p3","workspace_id":"w1","tab_id":"w1:t1","label":"worker-2: Worker kd-run/SLICE-2 attempt 1"},
+                {"pane_id":"w1:p4","workspace_id":"w1","tab_id":"w1:t1","label":"worker-3: Worker kd-run/SLICE-3 attempt 1"},
+                {"pane_id":"w1:p5","workspace_id":"w1","tab_id":"w1:t1","label":"worker-4: Worker kd-run/SLICE-4 attempt 1"}
+            ]),
+            6,
+        );
+        let workspace = test_workspace(None);
+
+        let inspection = adapter
+            .prepare_worker_layout(&workspace, Path::new("/repo/worker-5"), &[])
+            .unwrap();
+        assert_eq!(inspection.selected_tab_id(), Some("w1:t2"));
+        assert_eq!(inspection.next_worker_slot_index(), 1);
+
+        let plan = CockpitLayoutPlanner.plan(1).unwrap();
+        let mut slot = plan.worker_slots[0].clone();
+        slot.tab_id = inspection.selected_tab_id().map(str::to_string);
+        let opened = adapter
+            .start_tui_worker_agent_in_slot_once(&workspace, &slot, &test_tui_worker("SLICE-5"))
+            .unwrap();
+
+        assert_eq!(opened.slot_name, "worker-1");
+        assert_eq!(opened.slot_index, 1);
+
+        let inspection = adapter
+            .prepare_worker_layout(&workspace, Path::new("/repo/worker-6"), &[])
+            .unwrap();
+        assert_eq!(inspection.selected_tab_id(), Some("w1:t2"));
+        assert_eq!(inspection.next_worker_slot_index(), 2);
+        let plan = CockpitLayoutPlanner.plan(2).unwrap();
+        let mut slot = plan.worker_slots[1].clone();
+        slot.tab_id = inspection.selected_tab_id().map(str::to_string);
+        adapter
+            .start_tui_worker_agent_in_slot_once(&workspace, &slot, &test_tui_worker("SLICE-6"))
+            .unwrap();
+
+        let state = fake_herdr_state(&dir);
+        let panes = state["panes"].as_array().unwrap();
+        assert_eq!(
+            panes
+                .iter()
+                .filter(|pane| {
+                    pane["tab_id"] == "w1:t1"
+                        && pane["label"]
+                            .as_str()
+                            .is_some_and(|label| label.starts_with("worker-"))
+                })
+                .count(),
+            4
+        );
+        assert!(panes.iter().any(|pane| {
+            pane["tab_id"] == "w1:t2"
+                && pane["label"].as_str() == Some("worker-1: Worker kd-run/SLICE-5 attempt 1")
+        }));
+        assert!(panes.iter().any(|pane| {
+            pane["tab_id"] == "w1:t2"
+                && pane["label"].as_str() == Some("worker-2: Worker kd-run/SLICE-6 attempt 1")
+        }));
+    }
+
+    #[test]
+    fn durable_worker_identity_survives_mutable_herdr_labels() {
+        let (dir, adapter) = fake_herdr_fixture(
+            serde_json::json!([
+                {"pane_id":"w1:p1","workspace_id":"w1","tab_id":"w1:t1","label":"✓ SLICE-1 merged"},
+                {"pane_id":"w1:p2","workspace_id":"w1","tab_id":"w1:t1","label":RUN_STATUS_FEED_PANE}
+            ]),
+            3,
+        );
+        let before = fake_herdr_state(&dir);
+        let retained = vec![CockpitRetainedWorkerPane {
+            pane_id: "w1:p1".to_string(),
+            slot_name: "worker-1".to_string(),
+        }];
+
+        let inspection = adapter
+            .prepare_worker_layout(
+                &test_workspace(None),
+                Path::new("/repo/worker-2"),
+                &retained,
+            )
+            .unwrap();
+
+        assert_eq!(inspection.selected_tab_id(), Some("w1:t1"));
+        assert_eq!(inspection.next_worker_slot_index(), 2);
+        assert_eq!(fake_herdr_state(&dir)["next_pane"], before["next_pane"]);
+    }
+
+    #[test]
+    fn worker_tab_history_is_hard_bounded_before_pi_start() {
+        let mut panes = Vec::new();
+        for tab in 1..=COCKPIT_LAYOUT_MAX_WORKER_TABS {
+            for slot in 1..=COCKPIT_LAYOUT_MAX_WORKERS {
+                panes.push(serde_json::json!({
+                    "pane_id": format!("w1:t{tab}:p{slot}"),
+                    "workspace_id": "w1",
+                    "tab_id": format!("w1:t{tab}"),
+                    "label": format!("worker-{slot}: Worker kd-run/SLICE-{tab}-{slot} attempt 1")
+                }));
+            }
+        }
+        let (dir, adapter) = fake_herdr_fixture(
+            serde_json::Value::Array(panes),
+            COCKPIT_LAYOUT_MAX_RETAINED_WORKER_PANES + 1,
+        );
+        let before = fake_herdr_state(&dir);
+
+        let err = adapter
+            .prepare_worker_layout(&test_workspace(None), Path::new("/repo/worker-17"), &[])
+            .unwrap_err();
+
+        assert!(err.to_string().contains("retained-history bound reached"));
+        assert!(
+            err.to_string()
+                .contains("refusing to create an unbounded tab")
+        );
+        let after = fake_herdr_state(&dir);
+        assert_eq!(after["next_pane"], before["next_pane"]);
+        assert_eq!(after["panes"], before["panes"]);
+    }
+
+    #[test]
+    fn wrapper_missing_anchor_is_definitely_before_pi() {
+        let (_dir, adapter) = fake_herdr_fixture(
+            serde_json::json!([
+                {"pane_id":"w1:p2","workspace_id":"w1","tab_id":"w1:t1","label":RUN_STATUS_FEED_PANE},
+                {"pane_id":"w1:p8","workspace_id":"w1","tab_id":"w1:t1","label":"worker-3: Worker kd-run/SLICE-3 attempt 1"}
+            ]),
+            5,
+        );
+        let plan = CockpitLayoutPlanner.plan(4).unwrap();
+        let request = CockpitPaneRequest {
+            label: "Worker kd-run/SLICE-4 attempt 1".to_string(),
+            command: "pi".to_string(),
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::new(),
+        };
+
+        let err = adapter
+            .place_worker_slot_pane(
+                &test_workspace(None),
+                &plan,
+                &plan.worker_slots[3],
+                &request,
+            )
+            .unwrap_err();
+
+        assert!(err.is::<CockpitBeforePiLaunchError>());
+    }
+
+    #[test]
+    fn tui_missing_anchor_is_definitely_before_pi() {
+        let (_dir, adapter) = fake_herdr_fixture(
+            serde_json::json!([
+                {"pane_id":"w1:p2","workspace_id":"w1","tab_id":"w1:t1","label":RUN_STATUS_FEED_PANE},
+                {"pane_id":"w1:p8","workspace_id":"w1","tab_id":"w1:t1","label":"worker-3: Worker kd-run/SLICE-3 attempt 1"}
+            ]),
+            5,
+        );
+        let plan = CockpitLayoutPlanner.plan(4).unwrap();
+
+        let err = adapter
+            .start_tui_worker_agent_in_slot_once(
+                &test_workspace(None),
+                &plan.worker_slots[3],
+                &test_tui_worker("SLICE-4"),
+            )
+            .unwrap_err();
+
+        assert!(err.is::<CockpitBeforePiLaunchError>());
+    }
+
+    #[test]
+    fn tui_resource_reconciliation_closes_or_proves_absent_by_deterministic_agent_name() {
+        let (dir, adapter) = fake_herdr_fixture(
+            serde_json::json!([
+                {"pane_id":"w1:p1","workspace_id":"w1","tab_id":"w1:t1","label":WORKER_REGION_PLACEHOLDER_PANE},
+                {"pane_id":"w1:p2","workspace_id":"w1","tab_id":"w1:t1","label":RUN_STATUS_FEED_PANE}
+            ]),
+            3,
+        );
+        let worker = test_tui_worker("SLICE-RECOVER");
+        let opened = adapter
+            .start_tui_worker_agent_in_slot_once(
+                &test_workspace(Some("w1:p1")),
+                &CockpitLayoutPlanner.plan(1).unwrap().worker_slots[0],
+                &worker,
+            )
+            .unwrap();
+
+        assert_eq!(
+            adapter.reconcile_tui_worker_agent(&worker.name).unwrap(),
+            CockpitResourceReconciliation::Closed {
+                pane_id: opened.pane_id.clone()
+            }
+        );
+        assert!(
+            fake_herdr_state(&dir)["panes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|pane| pane["pane_id"] != opened.pane_id)
+        );
+        assert_eq!(
+            adapter.reconcile_tui_worker_agent(&worker.name).unwrap(),
+            CockpitResourceReconciliation::Absent
+        );
+    }
+
+    #[test]
+    fn tui_decoration_failure_after_agent_start_preserves_worker_with_warning() {
+        let (dir, adapter) = fake_herdr_fixture(
+            serde_json::json!([
+                {"pane_id":"w1:p1","workspace_id":"w1","tab_id":"w1:t1","label":WORKER_REGION_PLACEHOLDER_PANE},
+                {"pane_id":"w1:p2","workspace_id":"w1","tab_id":"w1:t1","label":RUN_STATUS_FEED_PANE}
+            ]),
+            3,
+        );
+        let state_path = dir.path().join("fake-herdr-state.json");
+        let mut state = fake_herdr_state(&dir);
+        state["fail_move"] = serde_json::Value::Bool(true);
+        fs::write(&state_path, state.to_string()).unwrap();
+
+        let opened = adapter
+            .start_tui_worker_agent_in_slot_once(
+                &test_workspace(Some("w1:p1")),
+                &CockpitLayoutPlanner.plan(1).unwrap().worker_slots[0],
+                &test_tui_worker("SLICE-1"),
+            )
+            .unwrap();
+
+        assert_eq!(opened.pane_id, "w1:p4");
+        assert_eq!(opened.warnings.len(), 1);
+        assert!(opened.warnings[0].contains("decoration was incomplete"));
+        let state = fake_herdr_state(&dir);
+        assert_eq!(state["next_pane"], 5);
+        assert!(state["panes"].as_array().unwrap().iter().any(|pane| {
+            pane["pane_id"] == "w1:p4"
+                && pane["label"] == "worker-1: Worker kd-run/SLICE-1 attempt 1"
+        }));
     }
 
     #[test]
@@ -3352,6 +3980,7 @@ fail("unsupported", "unsupported fake herdr command: " + " ".join(args))
             command: "/bin/sh wrapper.sh".to_string(),
             cwd: PathBuf::from("/repo/worker"),
             env: vec![("KHAZAD_COCKPIT_WORKER".to_string(), "1".to_string())],
+            retained_worker_panes: Vec::new(),
         };
 
         let opened = Cockpit::new(CockpitMode::Herdr, adapter.clone())
@@ -3369,6 +3998,7 @@ fail("unsupported", "unsupported fake herdr command: " + " ".join(args))
                 slot_name: "worker-1".to_string(),
                 slot_index: 1,
                 slot_region: "left-worker-region".to_string(),
+                stale_retained_pane_ids: Vec::new(),
             })
         );
         let calls = adapter.calls();
@@ -3401,6 +4031,7 @@ fail("unsupported", "unsupported fake herdr command: " + " ".join(args))
             command: "first".to_string(),
             cwd: PathBuf::from("/repo/worker-1"),
             env: Vec::new(),
+            retained_worker_panes: Vec::new(),
         };
         let second = CockpitWorkerPaneRequest {
             run_id: "kd-run".to_string(),
@@ -3410,6 +4041,7 @@ fail("unsupported", "unsupported fake herdr command: " + " ".join(args))
             command: "second".to_string(),
             cwd: PathBuf::from("/repo/worker-2"),
             env: Vec::new(),
+            retained_worker_panes: Vec::new(),
         };
         let cockpit = Cockpit::new(CockpitMode::Herdr, adapter.clone());
 
@@ -3427,13 +4059,20 @@ fail("unsupported", "unsupported fake herdr command: " + " ".join(args))
                 slot_name: "worker-2".to_string(),
                 slot_index: 2,
                 slot_region: "left-worker-region".to_string(),
+                stale_retained_pane_ids: Vec::new(),
             })
         );
     }
 
     #[test]
-    fn cockpit_tui_worker_uses_layout_v2_worker_slot() {
+    fn cockpit_tui_worker_reuses_first_open_layout_slot() {
         let adapter = FakeCockpitAdapter::default();
+        adapter
+            .layout
+            .lock()
+            .unwrap()
+            .worker_slots
+            .push("worker-3".to_string());
         let request = CockpitRunRequest {
             repo_path: PathBuf::from("/repo"),
             khazad_home: PathBuf::from("/khazad-home"),
@@ -3452,6 +4091,7 @@ fail("unsupported", "unsupported fake herdr command: " + " ".join(args))
                 "KHAZAD_WORKER_RESULT_PATH".to_string(),
                 "/repo/.workflow/runs/kd-run/outputs/result.json".to_string(),
             )],
+            retained_worker_panes: Vec::new(),
         };
 
         let opened = Cockpit::new(CockpitMode::Herdr, adapter.clone())
@@ -3471,6 +4111,8 @@ fail("unsupported", "unsupported fake herdr command: " + " ".join(args))
                 slot_name: "worker-1".to_string(),
                 slot_index: 1,
                 slot_region: "left-worker-region".to_string(),
+                warnings: Vec::new(),
+                stale_retained_pane_ids: Vec::new(),
             })
         );
         let calls = adapter.calls();
@@ -3509,6 +4151,7 @@ fail("unsupported", "unsupported fake herdr command: " + " ".join(args))
                 argv: vec!["pi".to_string(), format!("@prompt-{index}.md")],
                 cwd: PathBuf::from(format!("/repo/worker-{index}")),
                 env: Vec::new(),
+                retained_worker_panes: Vec::new(),
             };
             match cockpit.open_tui_worker_agent(&request, &worker).unwrap() {
                 CockpitTuiWorkerLaunch::Opened(opened) => {

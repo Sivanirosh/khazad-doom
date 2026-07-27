@@ -5,6 +5,7 @@ use crate::{artifact, gitutil};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::fs::{File, OpenOptions};
@@ -818,6 +819,33 @@ struct PiWrapperStatus {
 }
 
 const KHAZAD_WORKER_EXTENSION_INDEX_JS: &str = include_str!("../extensions/khazad-worker/index.js");
+pub(crate) const KHAZAD_WORKER_RESULT_SOURCE_V1: &str = "khazad_worker_submit_worker_result_v1";
+pub(crate) const KHAZAD_WORKER_RESULT_SOURCE_V2: &str = "khazad_worker_submit_worker_result_v2";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PiTuiWorkerResultContract {
+    pub(crate) source: String,
+    pub(crate) schema_version: u64,
+    pub(crate) sha256: String,
+}
+
+impl PiTuiWorkerResultContract {
+    pub(crate) fn current(sha256: impl Into<String>) -> Self {
+        Self {
+            source: KHAZAD_WORKER_RESULT_SOURCE_V2.to_string(),
+            schema_version: 2,
+            sha256: sha256.into(),
+        }
+    }
+
+    pub(crate) fn legacy_v1(sha256: impl Into<String>) -> Self {
+        Self {
+            source: KHAZAD_WORKER_RESULT_SOURCE_V1.to_string(),
+            schema_version: 1,
+            sha256: sha256.into(),
+        }
+    }
+}
 
 pub(crate) fn prepare_pi_wrapper_artifacts(
     spec: &PiCommandSpec,
@@ -833,6 +861,7 @@ pub(crate) fn prepare_pi_wrapper_artifacts(
         &artifacts.exit_path,
         &artifacts.status_path,
         &artifacts.result_path,
+        &artifacts.result_schema_path,
     ] {
         let _ = fs::remove_file(path);
     }
@@ -845,6 +874,7 @@ pub(crate) fn prepare_pi_wrapper_artifacts(
         &artifacts.prompt_path,
         build_prompt(&job.prompt, &job.json_schema),
     )?;
+    write_private(&artifacts.result_schema_path, job.json_schema.clone())?;
     write_private(&artifacts.env_path, env_file_text(&job.env))?;
     artifact::write_json(
         &artifacts.command_path,
@@ -858,6 +888,8 @@ pub(crate) fn prepare_pi_wrapper_artifacts(
             "exit_path": artifacts.exit_path,
             "status_path": artifacts.status_path,
             "result_path": artifacts.result_path,
+            "result_schema_path": artifacts.result_schema_path,
+            "result_schema_sha256": format!("{:x}", Sha256::digest(job.json_schema.as_bytes())),
             "atomic_json_writer": &atomic_json_writer,
             "env_keys": effective_env(&job.env).keys().cloned().collect::<Vec<_>>(),
             "contract": "khazad-owned-herdr-pi-wrapper-v1",
@@ -877,7 +909,7 @@ pub(crate) fn prepare_pi_wrapper_artifacts(
 pub(crate) fn prepare_pi_tui_worker_artifacts(
     spec: &PiCommandSpec,
     job: &Job,
-    artifacts: &PiTuiWorkerArtifacts,
+    artifacts: &mut PiTuiWorkerArtifacts,
     session_name: &str,
 ) -> Result<Vec<String>> {
     if let Some(parent) = artifacts.prompt_path.parent() {
@@ -894,6 +926,8 @@ pub(crate) fn prepare_pi_tui_worker_artifacts(
         &artifacts.extension_index_path,
         KHAZAD_WORKER_EXTENSION_INDEX_JS.to_string(),
     )?;
+    write_private(&artifacts.result_schema_path, job.json_schema.clone())?;
+    artifacts.result_schema_sha256 = format!("{:x}", Sha256::digest(job.json_schema.as_bytes()));
 
     let mut argv = Vec::new();
     argv.push(spec.bin.clone());
@@ -914,8 +948,10 @@ pub(crate) fn prepare_pi_tui_worker_artifacts(
             "result_path": artifacts.result_path,
             "extension_dir": artifacts.extension_dir,
             "extension_index_path": artifacts.extension_index_path,
-            "contract": "khazad-owned-herdr-pi-tui-worker-v1",
-            "result_source": "khazad_worker_submit_worker_result_v1",
+            "result_schema_path": artifacts.result_schema_path,
+            "result_schema_sha256": artifacts.result_schema_sha256,
+            "contract": "khazad-owned-herdr-pi-tui-worker-v2",
+            "result_source": KHAZAD_WORKER_RESULT_SOURCE_V2,
         }),
     )?;
     Ok(argv)
@@ -923,6 +959,7 @@ pub(crate) fn prepare_pi_tui_worker_artifacts(
 
 pub(crate) fn parse_pi_tui_worker_result_artifact(
     artifacts: &PiTuiWorkerArtifacts,
+    expected: &PiTuiWorkerResultContract,
 ) -> Result<ResultData> {
     let value: Value = artifact::read_json(&artifacts.result_path).with_context(|| {
         format!(
@@ -934,8 +971,84 @@ pub(crate) fn parse_pi_tui_worker_result_artifact(
         .get("source")
         .and_then(Value::as_str)
         .context("Pi TUI worker result artifact omitted source")?;
-    if source != "khazad_worker_submit_worker_result_v1" {
-        bail!("Pi TUI worker result artifact had unexpected source {source:?}");
+    let schema_version = value
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .context("Pi TUI worker result artifact omitted schema_version")?;
+    if source != expected.source.as_str() {
+        bail!(
+            "Pi TUI worker result artifact had source {source:?}, expected {:?}",
+            expected.source
+        );
+    }
+    if schema_version != expected.schema_version {
+        bail!(
+            "Pi TUI worker result artifact source {source:?} had schema_version {schema_version}, expected {}",
+            expected.schema_version
+        );
+    }
+    match (source, schema_version) {
+        (KHAZAD_WORKER_RESULT_SOURCE_V2, 2) => {
+            let persisted_schema = fs::read(&artifacts.result_schema_path).with_context(|| {
+                format!(
+                    "read persisted Pi TUI worker result schema {}",
+                    artifacts.result_schema_path.display()
+                )
+            })?;
+            let persisted_schema_sha256 = format!("{:x}", Sha256::digest(&persisted_schema));
+            if expected.sha256.len() != 64
+                || !expected.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                bail!("durable Pi TUI worker result contract omitted a valid SHA-256");
+            }
+            if persisted_schema_sha256 != expected.sha256 {
+                bail!(
+                    "persisted Pi TUI worker result schema hash mismatch: durable launch expected {}, schema file has {persisted_schema_sha256}",
+                    expected.sha256
+                );
+            }
+            let result_contract_sha256 = value
+                .get("result_contract_sha256")
+                .and_then(Value::as_str)
+                .context("Pi TUI worker result artifact omitted result_contract_sha256")?;
+            if result_contract_sha256 != expected.sha256 {
+                bail!(
+                    "Pi TUI worker result contract hash mismatch: expected {}, got {result_contract_sha256}",
+                    expected.sha256
+                );
+            }
+        }
+        (KHAZAD_WORKER_RESULT_SOURCE_V1, 1) => {
+            if artifacts.result_schema_path.exists() && !expected.sha256.is_empty() {
+                let persisted_schema =
+                    fs::read(&artifacts.result_schema_path).with_context(|| {
+                        format!(
+                            "read persisted legacy Pi TUI worker result schema {}",
+                            artifacts.result_schema_path.display()
+                        )
+                    })?;
+                let persisted_schema_sha256 = format!("{:x}", Sha256::digest(&persisted_schema));
+                if persisted_schema_sha256 != expected.sha256 {
+                    bail!(
+                        "persisted legacy Pi TUI worker schema hash mismatch: durable launch expected {}, schema file has {persisted_schema_sha256}",
+                        expected.sha256
+                    );
+                }
+            }
+            if let Some(result_contract_sha256) =
+                value.get("result_contract_sha256").and_then(Value::as_str)
+                && !expected.sha256.is_empty()
+                && result_contract_sha256 != expected.sha256
+            {
+                bail!(
+                    "legacy Pi TUI worker result contract hash mismatch: expected {}, got {result_contract_sha256}",
+                    expected.sha256
+                );
+            }
+        }
+        _ => bail!(
+            "Pi TUI worker result artifact source {source:?} is incompatible with schema_version {schema_version}"
+        ),
     }
     let output = value
         .get("result")
@@ -1070,6 +1183,23 @@ pub(crate) fn collect_pi_wrapper_result(
         &job.runtime,
     )?;
     let data = parse_pi_artifact_result(job, artifacts, exit_code, Some(pid))?;
+    write_pi_wrapper_result_artifact(
+        job,
+        artifacts,
+        &data,
+        stdout_lines.total_lines,
+        stderr_lines.total_lines,
+    )?;
+    Ok(data)
+}
+
+fn write_pi_wrapper_result_artifact(
+    job: &Job,
+    artifacts: &PiWrapperArtifacts,
+    data: &ResultData,
+    stdout_lines: usize,
+    stderr_lines: usize,
+) -> Result<()> {
     let stdout_bytes = fs::metadata(&artifacts.stdout_path).map_or(0, |metadata| metadata.len());
     let stderr_bytes = fs::metadata(&artifacts.stderr_path).map_or(0, |metadata| metadata.len());
     artifact::write_json(
@@ -1079,25 +1209,96 @@ pub(crate) fn collect_pi_wrapper_result(
             "usage": data.usage,
             "contract_warnings": data.contract_warnings,
             "source": "khazad_owned_wrapper_artifacts",
+            "result_contract_sha256": format!("{:x}", Sha256::digest(job.json_schema.as_bytes())),
             "output_capture": {
                 "schema_version": 1,
                 "capture": "bounded_tail_with_append_only_raw_spill",
                 "total_bytes": stdout_bytes.saturating_add(stderr_bytes),
                 "stdout_bytes": stdout_bytes,
                 "stderr_bytes": stderr_bytes,
-                "stdout_lines": stdout_lines.total_lines,
-                "stderr_lines": stderr_lines.total_lines,
+                "stdout_lines": stdout_lines,
+                "stderr_lines": stderr_lines,
                 "retained_output_bytes_per_stream": job.runtime.retained_output_bytes,
                 "retained_output_lines_per_stream": job.runtime.retained_output_lines,
                 "truncated": stdout_bytes > job.runtime.retained_output_bytes as u64
                     || stderr_bytes > job.runtime.retained_output_bytes as u64
-                    || stdout_lines.total_lines > job.runtime.retained_output_lines
-                    || stderr_lines.total_lines > job.runtime.retained_output_lines,
+                    || stdout_lines > job.runtime.retained_output_lines
+                    || stderr_lines > job.runtime.retained_output_lines,
                 "spill_paths": [artifacts.stdout_path.clone(), artifacts.stderr_path.clone()],
             },
         }),
-    )?;
-    Ok(data)
+    )
+}
+
+pub(crate) fn recover_pi_wrapper_result_artifact(
+    job: &Job,
+    artifacts: &PiWrapperArtifacts,
+) -> Result<Option<ResultData>> {
+    if artifacts.result_path.exists() {
+        return Ok(None);
+    }
+    let Some(status) = read_wrapper_status(&artifacts.status_path)? else {
+        return Ok(None);
+    };
+    if status.state != "finished" {
+        return Ok(None);
+    }
+    let Some(exit_code) = read_wrapper_exit_code(artifacts)? else {
+        return Ok(None);
+    };
+    let data = parse_pi_artifact_result(job, artifacts, exit_code, status.pid)?;
+    // Line counts are live-observation telemetry. They are deliberately left at
+    // zero during crash recovery rather than rescanning unbounded raw output;
+    // byte totals and authoritative parsed output remain preserved.
+    write_pi_wrapper_result_artifact(job, artifacts, &data, 0, 0)?;
+    Ok(Some(data))
+}
+
+pub(crate) fn parse_pi_wrapper_result_artifact(
+    result_path: &Path,
+    expected_sha256: &str,
+    require_hash: bool,
+) -> Result<ResultData> {
+    let value: Value = artifact::read_json(result_path)
+        .with_context(|| format!("read Pi wrapper result {}", result_path.display()))?;
+    if value.get("source").and_then(Value::as_str) != Some("khazad_owned_wrapper_artifacts") {
+        bail!("Pi wrapper result artifact had an invalid or missing source");
+    }
+    let supplied_sha256 = value.get("result_contract_sha256").and_then(Value::as_str);
+    if require_hash && supplied_sha256.is_none() {
+        bail!("Pi wrapper result artifact omitted result_contract_sha256");
+    }
+    if let Some(supplied_sha256) = supplied_sha256
+        && !expected_sha256.is_empty()
+        && supplied_sha256 != expected_sha256
+    {
+        bail!(
+            "Pi wrapper result contract hash mismatch: expected {expected_sha256}, got {supplied_sha256}"
+        );
+    }
+    let output = value
+        .get("output")
+        .cloned()
+        .filter(|value| !value.is_null());
+    let usage = value
+        .get("usage")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .context("decode Pi wrapper result usage")?
+        .unwrap_or_default();
+    let contract_warnings = value
+        .get("contract_warnings")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .context("decode Pi wrapper result contract warnings")?
+        .unwrap_or_default();
+    Ok(ResultData {
+        output,
+        usage,
+        contract_warnings,
+    })
 }
 
 fn parse_pi_artifact_result(
@@ -1635,14 +1836,16 @@ fn is_zero(value: &usize) -> bool {
 mod tests {
     use super::{
         AGENT_AUTH_REQUIRED_FAILURE_KIND, CancellationToken, IncrementalFileLines, Job,
-        PiCommandSpec, PiRunner, PiWrapperLaunchError, Runner, RunnerError, RunnerEvent,
-        RunnerMetadata, RunnerSpec, RunnerTranscript, emit_new_file_lines, extract_json_object,
+        KHAZAD_WORKER_RESULT_SOURCE_V2, PiCommandSpec, PiRunner, PiTuiWorkerResultContract,
+        PiWrapperLaunchError, Runner, RunnerError, RunnerEvent, RunnerMetadata, RunnerSpec,
+        RunnerTranscript, emit_new_file_lines, extract_json_object,
         parse_pi_tui_worker_result_artifact, prepare_pi_tui_worker_artifacts,
         prepare_pi_wrapper_artifacts, wait_for_pi_wrapper_launch,
     };
     use crate::artifact;
     use crate::domain::RuntimeConfig;
-    use serde_json::json;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, HashSet};
     use std::fs;
     use std::sync::{Arc, Mutex};
@@ -2093,7 +2296,7 @@ mod tests {
     fn prepares_tui_worker_artifacts_with_embedded_extension_and_without_json_mode() {
         let temp = tempfile::tempdir().unwrap();
         let store = artifact::Store::new(temp.path());
-        let artifacts = store
+        let mut artifacts = store
             .pi_tui_worker_artifacts_for_output_path(
                 &temp.path().join("slice.worker.attempt-1.json"),
             )
@@ -2120,7 +2323,7 @@ mod tests {
         };
 
         let argv =
-            prepare_pi_tui_worker_artifacts(&spec, &job, &artifacts, "session-name").unwrap();
+            prepare_pi_tui_worker_artifacts(&spec, &job, &mut artifacts, "session-name").unwrap();
         let argv_set: HashSet<_> = argv.iter().map(String::as_str).collect();
         assert_eq!(argv[0], "pi");
         assert!(
@@ -2141,6 +2344,18 @@ mod tests {
         let embedded_extension = std::fs::read_to_string(&artifacts.extension_index_path).unwrap();
         assert!(embedded_extension.contains("submit_worker_result"));
         assert!(embedded_extension.contains("herdr:blocked"));
+        assert_eq!(
+            std::fs::read_to_string(&artifacts.result_schema_path).unwrap(),
+            job.json_schema
+        );
+        assert!(!artifacts.result_schema_sha256.is_empty());
+        let command: Value = artifact::read_json(&artifacts.command_path).unwrap();
+        assert_eq!(command["contract"], "khazad-owned-herdr-pi-tui-worker-v2");
+        assert_eq!(command["result_source"], KHAZAD_WORKER_RESULT_SOURCE_V2);
+        assert_eq!(
+            command["result_schema_sha256"],
+            artifacts.result_schema_sha256
+        );
     }
 
     #[test]
@@ -2176,6 +2391,14 @@ mod tests {
         assert!(script.contains("setsid /bin/sh -c"));
         let command: serde_json::Value = artifact::read_json(&artifacts.command_path).unwrap();
         assert!(command["atomic_json_writer"].is_string());
+        assert_eq!(
+            std::fs::read_to_string(&artifacts.result_schema_path).unwrap(),
+            job.json_schema
+        );
+        assert_eq!(
+            command["result_schema_sha256"],
+            format!("{:x}", Sha256::digest(job.json_schema.as_bytes()))
+        );
     }
 
     #[cfg(unix)]
@@ -2411,7 +2634,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_tui_worker_result_artifact() {
+    fn parses_tui_worker_result_artifact_from_durable_contract_after_reconstruction() {
         let temp = tempfile::tempdir().unwrap();
         let store = artifact::Store::new(temp.path());
         let artifacts = store
@@ -2419,12 +2642,18 @@ mod tests {
                 &temp.path().join("slice.worker.attempt-1.json"),
             )
             .unwrap();
+        let schema = "{\"type\":\"object\"}";
+        let schema_sha256 = format!("{:x}", Sha256::digest(schema.as_bytes()));
+        let expected = PiTuiWorkerResultContract::current(&schema_sha256);
         std::fs::create_dir_all(artifacts.result_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(artifacts.result_schema_path.parent().unwrap()).unwrap();
+        std::fs::write(&artifacts.result_schema_path, schema).unwrap();
         artifact::write_json(
             &artifacts.result_path,
             &json!({
-                "schema_version": 1,
-                "source": "khazad_worker_submit_worker_result_v1",
+                "schema_version": 2,
+                "source": "khazad_worker_submit_worker_result_v2",
+                "result_contract_sha256": schema_sha256,
                 "result": {
                     "status": "complete",
                     "summary": "done",
@@ -2434,9 +2663,73 @@ mod tests {
         )
         .unwrap();
 
-        let data = parse_pi_tui_worker_result_artifact(&artifacts).unwrap();
+        let data = parse_pi_tui_worker_result_artifact(&artifacts, &expected).unwrap();
         let output = data.output.unwrap();
         assert!(output.get("slice_id").is_none());
         assert_eq!(output["status"], "complete");
+
+        artifact::write_json(
+            &artifacts.result_path,
+            &json!({
+                "schema_version": 2,
+                "source": "khazad_worker_submit_worker_result_v2",
+                "result": {
+                    "status": "complete",
+                    "summary": "missing active-contract attestation",
+                    "acceptance_status": []
+                }
+            }),
+        )
+        .unwrap();
+        assert!(
+            parse_pi_tui_worker_result_artifact(&artifacts, &expected)
+                .unwrap_err()
+                .to_string()
+                .contains("omitted result_contract_sha256")
+        );
+    }
+
+    #[test]
+    fn parses_legacy_tui_result_only_for_durable_legacy_launch_authority() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = artifact::Store::new(temp.path());
+        let artifacts = store
+            .pi_tui_worker_artifacts_for_output_path(
+                &temp.path().join("slice.worker.attempt-1.json"),
+            )
+            .unwrap();
+        std::fs::create_dir_all(artifacts.result_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(artifacts.result_schema_path.parent().unwrap()).unwrap();
+        std::fs::write(&artifacts.result_schema_path, "legacy schema").unwrap();
+        artifact::write_json(
+            &artifacts.command_path,
+            &json!({"result_source": "khazad_worker_submit_worker_result_v2"}),
+        )
+        .unwrap();
+        artifact::write_json(
+            &artifacts.result_path,
+            &json!({
+                "schema_version": 1,
+                "source": "khazad_worker_submit_worker_result_v1",
+                "result": {
+                    "status": "complete",
+                    "summary": "legacy result",
+                    "acceptance_status": []
+                }
+            }),
+        )
+        .unwrap();
+
+        std::fs::remove_file(&artifacts.result_schema_path).unwrap();
+        let legacy = PiTuiWorkerResultContract::legacy_v1("");
+        assert!(parse_pi_tui_worker_result_artifact(&artifacts, &legacy).is_ok());
+        let current =
+            PiTuiWorkerResultContract::current(format!("{:x}", Sha256::digest(b"legacy schema")));
+        assert!(
+            parse_pi_tui_worker_result_artifact(&artifacts, &current)
+                .unwrap_err()
+                .to_string()
+                .contains("expected")
+        );
     }
 }

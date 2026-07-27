@@ -3,8 +3,8 @@ use super::shell::{ShellCommand, ShellCommandError, ShellProgress};
 use super::{CancelledError, check_cancelled};
 use crate::agent::CancellationToken;
 use crate::domain::{
-    CommandExecutionEconomics, Finding, GateCommandResult, GateResult, RuntimeConfig, Slice,
-    VerifyCommand, WorkflowConfig,
+    CommandExecutionEconomics, ExecutableProvenance, Finding, GateCommandResult, GateResult,
+    RuntimeConfig, Slice, VerifyCommand, WorkflowConfig,
 };
 use crate::gitutil;
 use crate::state::{ProgressReporter, ProgressScope};
@@ -116,6 +116,33 @@ impl WorkflowGate {
         self
     }
 
+    /// Reject a verification entrypoint that is known to be incompatible with
+    /// the mandatory production supervisor before spending a Pi worker call.
+    /// This intentionally recognizes only the trusted `/snap/bin` boundary;
+    /// arbitrary shell descendants remain explicitly opaque.
+    pub(crate) fn preflight_slice_environment(
+        &self,
+        slice: &Slice,
+        worktree_root: &Path,
+        config: &WorkflowConfig,
+    ) -> Result<Option<GateCommandResult>> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = (slice, worktree_root, config);
+        #[cfg(target_os = "linux")]
+        for command in gate_verify_commands(slice, config)? {
+            let Ok(cwd) = verify_command_cwd(worktree_root, &command) else {
+                // A worker may be authorized to create the declared cwd. The
+                // normal gate retains authority for invalid-cwd handling.
+                continue;
+            };
+            let executable = Some(declared_executable_provenance(&command, &cwd.path));
+            if let Some(result) = security_policy_preflight_result(&command, executable) {
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn verify_slice_commands(
         &self,
         request: SliceVerificationRequest<'_>,
@@ -127,11 +154,11 @@ impl WorkflowGate {
         // itself. `verify_profile` is gate-only so broad repo checks such as
         // clippy do not become out-of-area worker blockers.
         for command in slice_verify_commands(request.slice) {
-            if command.command.trim().is_empty() {
+            if verify_command_is_empty(&command) {
                 continue;
             }
             check_cancelled(cancel)?;
-            result.tests_run.push(command.command.clone());
+            result.tests_run.push(verify_command_display(&command));
             let outcome = self.run_verify_command(
                 VerifyCommandExecutionRequest {
                     phase: "worker_verify",
@@ -153,7 +180,7 @@ impl WorkflowGate {
             result.commands.push(outcome.result.clone());
             if outcome.result.status != "passed" {
                 result.failure = Some(SliceVerificationFailure::from_command_result(
-                    &command.command,
+                    &verify_command_display(&command),
                     &outcome.result,
                 ));
                 return Ok(result);
@@ -275,7 +302,7 @@ impl WorkflowGate {
                     file: String::new(),
                     line: 0,
                     description: integration_gate_failure_description(
-                        &command.command,
+                        &verify_command_display(&command),
                         &outcome.result,
                     ),
                 });
@@ -383,7 +410,7 @@ impl WorkflowGate {
             .config
             .worktree_setup
             .iter()
-            .filter(|command| !command.command.trim().is_empty())
+            .filter(|command| !verify_command_is_empty(command))
             .collect();
         if commands.is_empty() {
             return Ok(GateResult {
@@ -422,7 +449,7 @@ impl WorkflowGate {
             }
             if outcome.result.status == "failed" {
                 findings.push(worktree_setup_failure_finding(
-                    &command.command,
+                    &verify_command_display(command),
                     &outcome.result,
                 ));
                 results.push(outcome.result);
@@ -485,6 +512,7 @@ impl WorkflowGate {
         cancel: &CancellationToken,
     ) -> Result<VerifyCommandExecutionOutcome> {
         let cwd_label = verify_command_cwd_label(request.command);
+        let command_display = verify_command_display(request.command);
         let dedupe_key = verify_command_key(request.command);
         let fallback_tree_sha = command_tree_sha(request.worktree_root);
         let cwd = match verify_command_cwd(request.worktree_root, request.command) {
@@ -499,7 +527,7 @@ impl WorkflowGate {
                     request.timeout,
                 );
                 let result = GateCommandResult {
-                    command: request.command.command.clone(),
+                    command: command_display.clone(),
                     status: "failed".to_string(),
                     exit_code: None,
                     output: format_command_environment_hint(
@@ -512,6 +540,7 @@ impl WorkflowGate {
                     cache_hit: false,
                     skip_reason: String::new(),
                     failure_kind: "invalid_cwd".to_string(),
+                    executable: None,
                     output_total_bytes: 0,
                     output_retained_bytes: 0,
                     output_truncated: false,
@@ -523,13 +552,14 @@ impl WorkflowGate {
                     &result,
                     &fallback_tree_sha,
                     &cache_key,
-                );
+                )?;
                 return Ok(VerifyCommandExecutionOutcome {
                     result,
                     cancelled: false,
                 });
             }
         };
+        let executable = Some(declared_executable_provenance(request.command, &cwd.path));
         let root_identity =
             gitutil::pinned_path_identity_digest(&cwd.root_directory, request.worktree_root)?;
         let cwd_identity = gitutil::pinned_path_identity_digest(&cwd.directory, &cwd.path)?;
@@ -555,7 +585,7 @@ impl WorkflowGate {
                         request.timeout,
                     );
                     let result = GateCommandResult {
-                        command: request.command.command.clone(),
+                        command: command_display.clone(),
                         status: "failed".to_string(),
                         exit_code: None,
                         output: format!(
@@ -567,13 +597,14 @@ impl WorkflowGate {
                         cache_hit: false,
                         skip_reason: String::new(),
                         failure_kind: "verification_workspace_dirty".to_string(),
+                        executable: None,
                         output_total_bytes: 0,
                         output_retained_bytes: 0,
                         output_truncated: false,
                         output_spill_paths: Vec::new(),
                         verification_workspace: Some(guard.precommand_evidence()),
                     };
-                    self.record_verify_command_economics(&request, &result, &tree_sha, &cache_key);
+                    self.record_verify_command_economics(&request, &result, &tree_sha, &cache_key)?;
                     return Ok(VerifyCommandExecutionOutcome {
                         result,
                         cancelled: false,
@@ -589,7 +620,7 @@ impl WorkflowGate {
                         request.timeout,
                     );
                     let result = GateCommandResult {
-                        command: request.command.command.clone(),
+                        command: command_display.clone(),
                         status: "failed".to_string(),
                         exit_code: None,
                         output: format!(
@@ -601,13 +632,14 @@ impl WorkflowGate {
                         cache_hit: false,
                         skip_reason: String::new(),
                         failure_kind: "verification_snapshot_failed".to_string(),
+                        executable: None,
                         output_total_bytes: 0,
                         output_retained_bytes: 0,
                         output_truncated: false,
                         output_spill_paths: Vec::new(),
                         verification_workspace: None,
                     };
-                    self.record_verify_command_economics(&request, &result, &tree_sha, &cache_key);
+                    self.record_verify_command_economics(&request, &result, &tree_sha, &cache_key)?;
                     return Ok(VerifyCommandExecutionOutcome {
                         result,
                         cancelled: false,
@@ -678,21 +710,20 @@ impl WorkflowGate {
             None
         };
         if let Some((output, evidence)) = validate_precommand() {
-            return Ok(
-                self.precommand_change_outcome(&request, &tree_sha, &cache_key, output, evidence)
-            );
+            return self
+                .precommand_change_outcome(&request, &tree_sha, &cache_key, output, evidence);
         }
         if request.cacheable
             && (!request.enforce_purity || ignored_digest_before.is_some())
             && let Some(mut cached) = self.cache.get(&cache_key)
         {
             if let Some((output, evidence)) = validate_precommand() {
-                return Ok(self
-                    .precommand_change_outcome(&request, &tree_sha, &cache_key, output, evidence));
+                return self
+                    .precommand_change_outcome(&request, &tree_sha, &cache_key, output, evidence);
             }
             cached.cache_hit = true;
             cached.duration_ms = 0;
-            self.record_verify_command_economics(&request, &cached, &tree_sha, &cache_key);
+            self.record_verify_command_economics(&request, &cached, &tree_sha, &cache_key)?;
             return Ok(VerifyCommandExecutionOutcome {
                 result: cached,
                 cancelled: false,
@@ -703,23 +734,31 @@ impl WorkflowGate {
             request.phase,
             request.slice_id,
             request.attempt,
-            &request.command.command,
+            &command_display,
             request.message,
         );
         let progress = self.shell_progress_sink(
             request.phase,
             request.slice_id,
             request.attempt,
-            &request.command.command,
+            &command_display,
             request.message,
         );
         if let Some((output, evidence)) = validate_precommand() {
-            return Ok(
-                self.precommand_change_outcome(&request, &tree_sha, &cache_key, output, evidence)
-            );
+            return self
+                .precommand_change_outcome(&request, &tree_sha, &cache_key, output, evidence);
         }
         let started_at = Instant::now();
-        let mut command = ShellCommand::new(&cwd.path, &request.command.command)
+        let command = if request.command.is_structured() {
+            ShellCommand::structured(
+                &cwd.path,
+                request.command.executable.clone(),
+                request.command.args.clone(),
+            )
+        } else {
+            ShellCommand::new(&cwd.path, &request.command.command)
+        };
+        let mut command = command
             .pinned_cwd(&cwd.directory)?
             .timeout(request.timeout)
             .termination_grace(self.termination_grace)
@@ -749,7 +788,13 @@ impl WorkflowGate {
         let cancelled = output.is_err() && cancel.is_cancelled() && !supervision_failed;
         let mut result = match output {
             Ok(output) => {
-                let failure_kind = command_failure_kind(output.exit_code(), output.success());
+                let combined_output = output.trimmed_combined_output();
+                let failure_kind = command_failure_kind(
+                    output.exit_code(),
+                    output.success(),
+                    executable.as_ref(),
+                    &combined_output,
+                );
                 let output_total_bytes = output
                     .stdout_total_bytes()
                     .saturating_add(output.stderr_total_bytes());
@@ -761,13 +806,13 @@ impl WorkflowGate {
                     .map(|path| path.to_string_lossy().to_string())
                     .collect();
                 GateCommandResult {
-                    command: request.command.command.clone(),
+                    command: command_display.clone(),
                     status: if output.success() { "passed" } else { "failed" }.to_string(),
                     exit_code: output.exit_code(),
                     output: maybe_add_environment_hint(
                         request.command,
                         &failure_kind,
-                        output.trimmed_combined_output(),
+                        combined_output,
                     ),
                     cwd: cwd_label.clone(),
                     dedupe_key: dedupe_key.clone(),
@@ -775,6 +820,7 @@ impl WorkflowGate {
                     cache_hit: false,
                     skip_reason: String::new(),
                     failure_kind,
+                    executable: executable.clone(),
                     output_total_bytes,
                     output_retained_bytes,
                     output_truncated,
@@ -789,7 +835,7 @@ impl WorkflowGate {
                     shell_error_failure_kind(err.as_ref()).to_string()
                 };
                 GateCommandResult {
-                    command: request.command.command.clone(),
+                    command: command_display.clone(),
                     status: "failed".to_string(),
                     exit_code: None,
                     output: maybe_add_environment_hint(
@@ -803,6 +849,7 @@ impl WorkflowGate {
                     cache_hit: false,
                     skip_reason: String::new(),
                     failure_kind,
+                    executable: executable.clone(),
                     output_total_bytes: 0,
                     output_retained_bytes: 0,
                     output_truncated: false,
@@ -844,7 +891,7 @@ impl WorkflowGate {
             });
         }
 
-        self.record_verify_command_economics(&request, &result, &tree_sha, &cache_key);
+        self.record_verify_command_economics(&request, &result, &tree_sha, &cache_key)?;
         if request.cacheable && safe_to_cache && !cancelled && result.status == "passed" {
             self.cache.insert(cache_key, result.clone());
         }
@@ -873,7 +920,7 @@ impl WorkflowGate {
             phase: "integration_gate".to_string(),
             slice_id: String::new(),
             attempt: 0,
-            command: command.command.clone(),
+            command: verify_command_display(command),
             cwd: cwd_label.clone(),
             status: "skipped".to_string(),
             exit_code: None,
@@ -883,9 +930,9 @@ impl WorkflowGate {
             cache_key,
             cache_hit: false,
             skip_reason: reason.to_string(),
-        });
+        })?;
         Ok(GateCommandResult {
-            command: command.command.clone(),
+            command: verify_command_display(command),
             status: "skipped".to_string(),
             exit_code: None,
             output: String::new(),
@@ -895,6 +942,7 @@ impl WorkflowGate {
             cache_hit: false,
             skip_reason: reason.to_string(),
             failure_kind: String::new(),
+            executable: None,
             output_total_bytes: 0,
             output_retained_bytes: 0,
             output_truncated: false,
@@ -910,9 +958,9 @@ impl WorkflowGate {
         cache_key: &str,
         output: String,
         evidence: Option<crate::domain::VerificationWorkspaceEvidence>,
-    ) -> VerifyCommandExecutionOutcome {
+    ) -> Result<VerifyCommandExecutionOutcome> {
         let result = GateCommandResult {
-            command: request.command.command.clone(),
+            command: verify_command_display(request.command),
             status: "failed".to_string(),
             exit_code: None,
             output,
@@ -922,17 +970,18 @@ impl WorkflowGate {
             cache_hit: false,
             skip_reason: String::new(),
             failure_kind: "verification_precommand_changed".to_string(),
+            executable: None,
             output_total_bytes: 0,
             output_retained_bytes: 0,
             output_truncated: false,
             output_spill_paths: Vec::new(),
             verification_workspace: evidence,
         };
-        self.record_verify_command_economics(request, &result, tree_sha, cache_key);
-        VerifyCommandExecutionOutcome {
+        self.record_verify_command_economics(request, &result, tree_sha, cache_key)?;
+        Ok(VerifyCommandExecutionOutcome {
             result,
             cancelled: false,
-        }
+        })
     }
 
     fn record_verify_command_economics(
@@ -941,12 +990,12 @@ impl WorkflowGate {
         result: &GateCommandResult,
         tree_sha: &str,
         cache_key: &str,
-    ) {
+    ) -> Result<()> {
         self.record_command_economics(CommandExecutionEconomics {
             phase: request.phase.to_string(),
             slice_id: request.slice_id.to_string(),
             attempt: request.attempt,
-            command: request.command.command.clone(),
+            command: verify_command_display(request.command),
             cwd: result.cwd.clone(),
             status: result.status.clone(),
             exit_code: result.exit_code,
@@ -956,13 +1005,14 @@ impl WorkflowGate {
             cache_key: cache_key.to_string(),
             cache_hit: result.cache_hit,
             skip_reason: result.skip_reason.clone(),
-        });
+        })
     }
 
-    fn record_command_economics(&self, command: CommandExecutionEconomics) {
+    fn record_command_economics(&self, command: CommandExecutionEconomics) -> Result<()> {
         if let Some(economics) = &self.economics {
-            economics.record_command(command);
+            economics.record_command(command)?;
         }
+        Ok(())
     }
 
     fn mark_progress(
@@ -1098,7 +1148,7 @@ fn integration_gate_commands(
     let mut by_key: HashMap<String, usize> = HashMap::new();
     for slice in slices {
         for command in gate_verify_commands(slice, config)? {
-            if command.command.trim().is_empty() {
+            if verify_command_is_empty(&command) {
                 continue;
             }
             let key = verify_command_key(&command);
@@ -1142,8 +1192,7 @@ fn slice_verify_commands(slice: &Slice) -> Vec<VerifyCommand> {
         .map(|command| VerifyCommand {
             command,
             timeout_seconds: slice.verify_timeout_seconds,
-            cwd: String::new(),
-            env: BTreeMap::new(),
+            ..VerifyCommand::default()
         })
         .collect()
 }
@@ -1272,16 +1321,36 @@ fn command_output_stem(
     ))
 }
 
+fn verify_command_is_empty(command: &VerifyCommand) -> bool {
+    command.command.trim().is_empty() && command.executable.trim().is_empty()
+}
+
+fn verify_command_display(command: &VerifyCommand) -> String {
+    if command.is_structured() {
+        format!(
+            "exec {} argv={}",
+            command.executable,
+            serde_json::to_string(&command.args).unwrap_or_else(|_| "[]".to_string())
+        )
+    } else {
+        command.command.clone()
+    }
+}
+
 fn verify_command_key(command: &VerifyCommand) -> String {
     let mut digest = Sha256::new();
-    update_length_prefixed_digest(&mut digest, b"verify-command-v1");
+    update_length_prefixed_digest(&mut digest, b"verify-command-v2");
     update_length_prefixed_digest(&mut digest, command.cwd.as_bytes());
     for (key, value) in &command.env {
         update_length_prefixed_digest(&mut digest, key.as_bytes());
         update_length_prefixed_digest(&mut digest, value.as_bytes());
     }
     update_length_prefixed_digest(&mut digest, command.command.as_bytes());
-    format!("verify-command-v1:{}", hex::encode(digest.finalize()))
+    update_length_prefixed_digest(&mut digest, command.executable.as_bytes());
+    for arg in &command.args {
+        update_length_prefixed_digest(&mut digest, arg.as_bytes());
+    }
+    format!("verify-command-v2:{}", hex::encode(digest.finalize()))
 }
 
 fn update_length_prefixed_digest(digest: &mut Sha256, field: &[u8]) {
@@ -1401,9 +1470,176 @@ fn verification_mutation_summary(mutation: &gitutil::VerificationMutationOutcome
     }
 }
 
-fn command_failure_kind(exit_code: Option<i32>, success: bool) -> String {
+fn opaque_shell_is_simple_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    let Some(entrypoint) = trimmed.split_whitespace().next() else {
+        return false;
+    };
+    !entrypoint.contains('=')
+        && !trimmed
+            .chars()
+            .any(|character| "'\"\\$;&|<>(){}[]*?!`\n\r".contains(character))
+}
+
+fn declared_executable_provenance(command: &VerifyCommand, cwd: &Path) -> ExecutableProvenance {
+    let structured = command.is_structured();
+    let token = if structured {
+        command.executable.trim()
+    } else {
+        command
+            .command
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+    };
+    let supervisor = if cfg!(target_os = "linux") {
+        "command_supervisor_v1:no_new_privs+seccomp"
+    } else {
+        "command_supervisor_v1:platform_default"
+    }
+    .to_string();
+    if !structured && !opaque_shell_is_simple_command(&command.command) {
+        return ExecutableProvenance {
+            entrypoint_token: token.to_string(),
+            resolved_path: String::new(),
+            canonical_path: String::new(),
+            is_executable: None,
+            coverage: "opaque_shell".to_string(),
+            supervisor,
+        };
+    }
+    let token_path = Path::new(token);
+    let resolved = if token_path.is_absolute() {
+        token_path.is_file().then(|| token_path.to_path_buf())
+    } else if token_path.components().count() > 1 {
+        let candidate = cwd.join(token_path);
+        candidate.is_file().then_some(candidate)
+    } else {
+        let path = command
+            .env
+            .get("PATH")
+            .cloned()
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
+        std::env::split_paths(&path)
+            .map(|directory| {
+                if directory.is_absolute() {
+                    directory.join(token)
+                } else {
+                    cwd.join(directory).join(token)
+                }
+            })
+            .find(|candidate| candidate.is_file())
+    };
+    let resolved_path = resolved
+        .as_ref()
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let canonical_path = resolved
+        .as_ref()
+        .and_then(|path| path.canonicalize().ok())
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_default();
+    #[cfg(unix)]
+    let is_executable = resolved.as_ref().and_then(|path| {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .ok()
+            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
+    });
+    #[cfg(not(unix))]
+    let is_executable = resolved.as_ref().map(|_| true);
+    let coverage = match (structured, resolved.is_some(), is_executable) {
+        (true, true, Some(false)) => "structured_argv_not_executable",
+        (true, true, _) => "structured_argv_exact",
+        (true, false, _) => "structured_argv_unresolved",
+        (false, true, Some(false)) => "declared_shell_entrypoint_not_executable",
+        (false, true, _) => "declared_shell_entrypoint_only",
+        (false, false, _) => "declared_shell_entrypoint_unresolved",
+    };
+    ExecutableProvenance {
+        entrypoint_token: token.to_string(),
+        resolved_path,
+        canonical_path,
+        is_executable,
+        coverage: coverage.to_string(),
+        supervisor,
+    }
+}
+
+fn executable_is_snap_entrypoint(executable: &ExecutableProvenance) -> bool {
+    Path::new(&executable.resolved_path).starts_with("/snap/bin")
+}
+
+fn security_policy_preflight_result(
+    command: &VerifyCommand,
+    executable: Option<ExecutableProvenance>,
+) -> Option<GateCommandResult> {
+    let provenance = executable.as_ref()?;
+    let (failure_kind, output) = if command.is_structured()
+        && provenance.is_executable == Some(false)
+    {
+        (
+            "command_not_executable",
+            format!(
+                "verification entrypoint resolves to {}, but the resolved file is not executable; install or chmod the intended tool, then resume",
+                provenance.resolved_path
+            ),
+        )
+    } else if executable_is_snap_entrypoint(provenance) {
+        (
+            "security_policy_incompatible",
+            format!(
+                "verification entrypoint resolves to {}, which is incompatible with Khazad-Doom's mandatory no_new_privs command supervisor; install the tool outside Snap or configure an explicit non-Snap PATH, then resume",
+                provenance.resolved_path
+            ),
+        )
+    } else {
+        return None;
+    };
+    Some(GateCommandResult {
+        command: verify_command_display(command),
+        status: "failed".to_string(),
+        exit_code: None,
+        output,
+        cwd: verify_command_cwd_label(command),
+        dedupe_key: verify_command_key(command),
+        duration_ms: 0,
+        cache_hit: false,
+        skip_reason: "blocked before worker launch".to_string(),
+        failure_kind: failure_kind.to_string(),
+        executable,
+        output_total_bytes: 0,
+        output_retained_bytes: 0,
+        output_truncated: false,
+        output_spill_paths: Vec::new(),
+        verification_workspace: None,
+    })
+}
+
+fn trusted_snap_no_new_privs_diagnostic(
+    executable: Option<&ExecutableProvenance>,
+    output: &str,
+) -> bool {
+    executable.is_some_and(|value| {
+        executable_is_snap_entrypoint(value)
+            && value.supervisor == "command_supervisor_v1:no_new_privs+seccomp"
+    }) && output.contains("snap-confine")
+        && output.contains("cap_dac_override")
+        && output.contains("necessary permissions")
+}
+
+fn command_failure_kind(
+    exit_code: Option<i32>,
+    success: bool,
+    executable: Option<&ExecutableProvenance>,
+    output: &str,
+) -> String {
     if success {
         return String::new();
+    }
+    if exit_code.is_some() && trusted_snap_no_new_privs_diagnostic(executable, output) {
+        return "security_policy_incompatible".to_string();
     }
     match exit_code {
         Some(126) => "command_not_executable".to_string(),
@@ -1434,6 +1670,7 @@ pub(crate) fn failure_kind_needs_operator(failure_kind: &str) -> bool {
             | "verification_mutated_worktree"
             | "verification_restoration_failed"
             | "process_supervision_failed"
+            | "security_policy_incompatible"
     )
 }
 
@@ -1538,11 +1775,14 @@ fn format_command_environment_hint(command: &VerifyCommand, output: String) -> S
 #[cfg(test)]
 mod tests {
     use super::{
-        IntegrationGateRequest, SliceVerificationRequest, WorkflowGate,
-        pause_next_integration_gate_before_outer_guard, verify_command_cwd, verify_command_key,
+        IntegrationGateRequest, SliceVerificationRequest, WorkflowGate, command_failure_kind,
+        declared_executable_provenance, pause_next_integration_gate_before_outer_guard,
+        security_policy_preflight_result, verify_command_cwd, verify_command_key,
     };
     use crate::agent::CancellationToken;
-    use crate::domain::{RuntimeConfig, Slice, VerifyCommand, VerifyProfile, WorkflowConfig};
+    use crate::domain::{
+        ExecutableProvenance, RuntimeConfig, Slice, VerifyCommand, VerifyProfile, WorkflowConfig,
+    };
     use crate::state::{ProgressReporter, Store as StateStore};
     use anyhow::Result;
     use std::collections::BTreeMap;
@@ -1595,6 +1835,125 @@ mod tests {
         Ok(worktree)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn executable_provenance_is_entrypoint_only_and_snap_diagnosis_requires_compound_evidence()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let executable = directory.path().join("uv");
+        fs::write(&executable, "#!/bin/sh\nexit 0\n")?;
+        let mut permissions = fs::metadata(&executable)?.permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&executable, permissions)?;
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PATH".to_string(),
+            directory.path().to_string_lossy().to_string(),
+        );
+        let command = VerifyCommand {
+            command: "uv run pytest".to_string(),
+            env,
+            ..VerifyCommand::default()
+        };
+        let provenance = declared_executable_provenance(&command, directory.path());
+        assert_eq!(provenance.entrypoint_token, "uv");
+        assert_eq!(provenance.resolved_path, executable.to_string_lossy());
+        assert_eq!(
+            provenance.canonical_path,
+            executable.canonicalize()?.to_string_lossy()
+        );
+        assert_eq!(provenance.is_executable, Some(true));
+        assert_eq!(provenance.coverage, "declared_shell_entrypoint_only");
+        let opaque = declared_executable_provenance(
+            &VerifyCommand {
+                command: "PATH=/tmp uv run pytest".to_string(),
+                ..VerifyCommand::default()
+            },
+            directory.path(),
+        );
+        assert_eq!(opaque.coverage, "opaque_shell");
+        assert!(opaque.resolved_path.is_empty());
+
+        let snap = ExecutableProvenance {
+            entrypoint_token: "uv".to_string(),
+            resolved_path: "/snap/bin/uv".to_string(),
+            canonical_path: "/snap/astral-uv/current/bin/uv".to_string(),
+            is_executable: Some(true),
+            coverage: "declared_shell_entrypoint_only".to_string(),
+            supervisor: "command_supervisor_v1:no_new_privs+seccomp".to_string(),
+        };
+        let preflight = security_policy_preflight_result(&command, Some(snap.clone())).unwrap();
+        assert_eq!(preflight.failure_kind, "security_policy_incompatible");
+        assert_eq!(preflight.skip_reason, "blocked before worker launch");
+        assert!(preflight.output.contains("install the tool outside Snap"));
+        let diagnostic = "snap-confine is packaged without necessary permissions and cannot continue: required permitted capability cap_dac_override not found";
+        assert_eq!(
+            command_failure_kind(Some(1), false, Some(&snap), diagnostic),
+            "security_policy_incompatible"
+        );
+        assert_eq!(
+            command_failure_kind(Some(1), false, None, diagnostic),
+            "command_failed",
+            "stderr text alone must not gain environment-classification authority"
+        );
+        let mut unattested_snap = snap.clone();
+        unattested_snap.supervisor = "unknown".to_string();
+        assert_eq!(
+            command_failure_kind(Some(1), false, Some(&unattested_snap), diagnostic),
+            "command_failed",
+            "Snap output without the mandatory supervisor attestation is insufficient"
+        );
+        assert_eq!(
+            command_failure_kind(Some(1), false, Some(&snap), "ordinary test failure"),
+            "command_failed",
+            "Snap identity alone must not reclassify an unrelated failure"
+        );
+
+        let non_executable = directory.path().join("non-executable-tool");
+        fs::write(&non_executable, "#!/bin/sh\nexit 0\n")?;
+        let command = VerifyCommand {
+            executable: non_executable.to_string_lossy().to_string(),
+            ..VerifyCommand::default()
+        };
+        let provenance = declared_executable_provenance(&command, directory.path());
+        assert_eq!(provenance.is_executable, Some(false));
+        assert_eq!(provenance.coverage, "structured_argv_not_executable");
+        let preflight = security_policy_preflight_result(&command, Some(provenance)).unwrap();
+        assert_eq!(preflight.failure_kind, "command_not_executable");
+        assert!(preflight.output.contains("chmod"));
+
+        let opaque_command = VerifyCommand {
+            command: format!("{} || true", non_executable.to_string_lossy()),
+            ..VerifyCommand::default()
+        };
+        let opaque_provenance = declared_executable_provenance(&opaque_command, directory.path());
+        assert_eq!(opaque_provenance.is_executable, None);
+        assert_eq!(opaque_provenance.coverage, "opaque_shell");
+        assert!(
+            security_policy_preflight_result(&opaque_command, Some(opaque_provenance)).is_none(),
+            "compound opaque shell expressions retain sh -c control-flow semantics"
+        );
+
+        let relative_bin = directory.path().join("bin");
+        fs::create_dir(&relative_bin)?;
+        let relative_executable = relative_bin.join("relative-tool");
+        fs::write(&relative_executable, "#!/bin/sh\nexit 0\n")?;
+        let mut permissions = fs::metadata(&relative_executable)?.permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&relative_executable, permissions)?;
+        let relative_command = VerifyCommand {
+            executable: "relative-tool".to_string(),
+            env: BTreeMap::from([("PATH".to_string(), "bin".to_string())]),
+            ..VerifyCommand::default()
+        };
+        let relative = declared_executable_provenance(&relative_command, directory.path());
+        assert_eq!(
+            relative.resolved_path,
+            relative_executable.to_string_lossy()
+        );
+        Ok(())
+    }
+
     #[test]
     fn bounded_gate_output_reports_retention_and_append_only_spill_metadata() -> Result<()> {
         let (home, gate) = test_gate()?;
@@ -1616,8 +1975,7 @@ mod tests {
                 commands: vec![VerifyCommand {
                     command: "head -c 2097152 /dev/zero | tr '\\0' x".to_string(),
                     timeout_seconds: 10,
-                    cwd: String::new(),
-                    env: BTreeMap::new(),
+                    ..VerifyCommand::default()
                 }],
             },
         );
@@ -1666,6 +2024,7 @@ mod tests {
                     timeout_seconds: 5,
                     cwd: "sub".to_string(),
                     env,
+                    ..VerifyCommand::default()
                 }],
             },
         );
@@ -1692,6 +2051,62 @@ mod tests {
         assert_eq!(result.summary, "integration gate passed");
         assert_eq!(result.commands.len(), 1);
         assert_eq!(result.commands[0].status, "passed");
+        assert_eq!(
+            result.commands[0]
+                .executable
+                .as_ref()
+                .map(|value| value.coverage.as_str()),
+            Some("opaque_shell")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn structured_verify_command_preserves_literal_argv_and_exact_provenance() -> Result<()> {
+        let (_home, gate) = test_gate()?;
+        let worktree = clean_git_worktree()?;
+        fs::write(worktree.path().join("marker with spaces;literal"), "ok\n")?;
+        crate::gitutil::commit_all(worktree.path(), "structured argv fixture")?;
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "structured".to_string(),
+            VerifyProfile {
+                commands: vec![VerifyCommand {
+                    executable: "/usr/bin/test".to_string(),
+                    args: vec!["-f".to_string(), "marker with spaces;literal".to_string()],
+                    timeout_seconds: 5,
+                    ..VerifyCommand::default()
+                }],
+            },
+        );
+        let config = WorkflowConfig {
+            verify_profiles: profiles,
+            ..WorkflowConfig::default()
+        };
+        config.validate()?;
+        let mut selected = slice("slice-structured");
+        selected.verify_profile = "structured".to_string();
+
+        let result = gate.run_integration_gate(
+            IntegrationGateRequest {
+                slices: &[selected],
+                integration_worktree: worktree.path(),
+                config: &config,
+            },
+            &CancellationToken::new(),
+        )?;
+
+        assert_eq!(result.status, "passed");
+        let command = &result.commands[0];
+        assert_eq!(
+            command.command,
+            "exec /usr/bin/test argv=[\"-f\",\"marker with spaces;literal\"]"
+        );
+        let provenance = command.executable.as_ref().unwrap();
+        assert_eq!(provenance.coverage, "structured_argv_exact");
+        assert_eq!(provenance.entrypoint_token, "/usr/bin/test");
+        assert_eq!(provenance.is_executable, Some(true));
+        assert!(!provenance.canonical_path.is_empty());
         Ok(())
     }
 
@@ -1705,7 +2120,7 @@ mod tests {
             command: "printf escaped > marker".to_string(),
             timeout_seconds: 5,
             cwd: "outside-link".to_string(),
-            env: BTreeMap::new(),
+            ..VerifyCommand::default()
         };
 
         let err = verify_command_cwd(worktree.path(), &command).unwrap_err();
@@ -1725,7 +2140,7 @@ mod tests {
             command: "printf pinned > marker".to_string(),
             timeout_seconds: 5,
             cwd: "sub".to_string(),
-            env: BTreeMap::new(),
+            ..VerifyCommand::default()
         };
         let cwd = verify_command_cwd(worktree.path(), &command)?;
         let original = worktree.path().join("original-sub");
@@ -1756,7 +2171,7 @@ mod tests {
             command: "printf after > tracked.txt".to_string(),
             timeout_seconds: 5,
             cwd: ".".to_string(),
-            env: BTreeMap::new(),
+            ..VerifyCommand::default()
         };
         let cwd = verify_command_cwd(&original_path, &command)?;
         let guard = crate::gitutil::VerificationWorktreeGuard::capture_pinned(
@@ -3669,6 +4084,7 @@ mod tests {
             timeout_seconds: 5,
             cwd: ".".to_string(),
             env,
+            ..VerifyCommand::default()
         };
 
         assert_ne!(
@@ -3694,8 +4110,8 @@ mod tests {
                     commands: vec![VerifyCommand {
                         command: "test \"$CACHE_VALUE\" = B".to_string(),
                         timeout_seconds: 5,
-                        cwd: String::new(),
                         env,
+                        ..VerifyCommand::default()
                     }],
                 },
             );

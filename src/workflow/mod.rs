@@ -27,9 +27,10 @@ pub use prompts::{
 };
 pub(crate) use read_model::{RunReadModel, RunReadModelBuilder, RunReadModelOptions};
 pub use schema::{REPAIR_RESULT_SCHEMA, WORKER_RESULT_SCHEMA};
+pub(crate) use schema::{decode_repair_result_wire, decode_worker_result_wire};
 pub(crate) use shell::{
     COMMAND_SUPERVISOR_ARG, protect_command_supervisor_result, run_command_supervisor,
-    write_command_supervisor_result,
+    run_structured_command_supervisor, write_command_supervisor_result,
 };
 
 pub(crate) fn check_cancelled(cancel: &CancellationToken) -> Result<()> {

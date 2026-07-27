@@ -2,10 +2,12 @@ use super::attention::{
     OperatorAttention, TerminalTransitionNotification, WorkerPaneTerminalRename,
 };
 use super::cockpit::{
-    CockpitLaunch, CockpitTuiWorkerLaunch, CockpitTuiWorkerRequest, CockpitWorkerLaunch,
-    CockpitWorkerPaneRequest, close_default_pane, notify_origin_replan_attention,
-    notify_origin_worker_question_attention, open_default_run_cockpit,
-    open_default_tui_worker_agent, open_default_worker_pane, take_cockpit_mode_transport_arg,
+    CockpitLaunch, CockpitResourceReconciliation, CockpitRetainedWorkerPane,
+    CockpitTuiWorkerLaunch, CockpitTuiWorkerLaunchError, CockpitTuiWorkerRequest,
+    CockpitWorkerLaunch, CockpitWorkerLaunchError, CockpitWorkerPaneRequest, close_default_pane,
+    notify_origin_replan_attention, notify_origin_worker_question_attention,
+    open_default_run_cockpit, open_default_tui_worker_agent, open_default_worker_pane,
+    reconcile_default_tui_worker_agent, take_cockpit_mode_transport_arg,
     worker_activity_pane_command,
 };
 use super::economics::{RunEconomicsRecorder, agent_call};
@@ -21,14 +23,16 @@ use super::gate::{
 use super::read_model::authorized_paths_from_proposal;
 use super::{
     CancelledError, REPAIR_RESULT_SCHEMA, RunReadModel, RunReadModelBuilder, RunReadModelOptions,
-    WORKER_RESULT_SCHEMA, check_cancelled, integration_repair_prompt, slice_repair_prompt,
-    worker_envelope_retry_prompt, worker_prompt,
+    WORKER_RESULT_SCHEMA, check_cancelled, decode_repair_result_wire, decode_worker_result_wire,
+    integration_repair_prompt, slice_repair_prompt, worker_envelope_retry_prompt, worker_prompt,
 };
 use crate::agent::{
-    CancellationToken, Job, PiCommandSpec, PiWrapperLaunchError, Runner, RunnerError, RunnerEvent,
+    CancellationToken, Job, KHAZAD_WORKER_RESULT_SOURCE_V2, PiCommandSpec,
+    PiTuiWorkerResultContract, PiWrapperLaunchError, Runner, RunnerError, RunnerEvent,
     RunnerEventKind, RunnerEventSink, RunnerLaunchFailure, RunnerMetadata, RunnerTranscript,
     collect_pi_wrapper_result, parse_pi_tui_worker_result_artifact,
-    prepare_pi_tui_worker_artifacts, prepare_pi_wrapper_artifacts, runner_from_spec,
+    parse_pi_wrapper_result_artifact, prepare_pi_tui_worker_artifacts,
+    prepare_pi_wrapper_artifacts, recover_pi_wrapper_result_artifact, runner_from_spec,
     wait_for_pi_wrapper_launch, worker_evidence_kind_for_runner, worker_evidence_label_for_runner,
 };
 use crate::agent_profile::{ProfileResolveInput, resolve_effective_worker_profile};
@@ -39,19 +43,19 @@ use crate::domain::{
     FrontierClassification, GateResult, Handoff, HandoffActionResult, HandoffDiagnostics,
     ImplementationSummary, IntegrationMergeCompletion, IntegrationMergeIntent,
     IntegrationMergeKind, IntegrationMergeState, MergeConflictReport, MissionEnvelope,
-    OriginNotificationTarget, PlanRevisions, RepairResult, RepairResultAuthority, RepairResultWire,
-    ReplanDecision, ReplanEvidenceLink, ReplanProposal, ReplanProposalSource, ReplanProposedChange,
-    Run, RunCheckpoint, RunInspection, RunLaunchIntent, RunStatus, Slice, SliceExitState,
+    OriginNotificationTarget, PlanRevisions, RepairResult, RepairResultAuthority, ReplanDecision,
+    ReplanEvidenceLink, ReplanProposal, ReplanProposalSource, ReplanProposedChange, Run,
+    RunCheckpoint, RunInspection, RunLaunchIntent, RunStatus, Slice, SliceExitState,
     SliceProvenance, SliceRun, SliceStatus, SliceValidationReport, SliceWriteResult,
     WorkerAttemptLedger, WorkerProfileEvidence, WorkerQuestion, WorkerResult,
-    WorkerResultAuthority, WorkerResultWire, WorkflowConfig, WorkflowExitStates, is_open_status,
+    WorkerResultAuthority, WorkflowConfig, WorkflowExitStates, is_open_status,
     replan_decision_commands,
 };
 use crate::gitutil;
 use crate::paths::{self, Paths};
 use crate::state::{
-    IntegrationMergePrepareOutcome, ProgressReporter, ProgressScope, Repo, RunAdmissionOutcome,
-    Store as StateStore, TerminalTransition,
+    CockpitWorkerResourceRecord, IntegrationMergePrepareOutcome, ProgressReporter, ProgressScope,
+    Repo, RunAdmissionOutcome, Store as StateStore, TerminalTransition,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
@@ -74,6 +78,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const MAX_WORKER_ATTEMPTS: usize = 3;
+pub const MAX_VERIFICATION_RESUME_ATTEMPTS: usize = 3;
 pub const DEFAULT_WORKER_ENVELOPE_RETRY_ATTEMPTS: usize = 2;
 pub const DEFAULT_SLICE_REPAIR_ATTEMPTS: usize = 1;
 pub const DEFAULT_REPAIR_ATTEMPTS: usize = 1;
@@ -81,6 +86,7 @@ const INTEGRATION_REPAIR_SCOPE_ID: &str = "integration-repair";
 static WORKTREE_ADD_LOCK: Mutex<()> = Mutex::new(());
 const WORKTREE_REMOVE_ATTEMPTS: usize = 3;
 const WORKTREE_REMOVE_RETRY_DELAY: Duration = Duration::from_millis(100);
+const WRAPPER_TERMINAL_STATUS_GRACE: Duration = Duration::from_secs(1);
 
 struct EconomicsStatusSnapshotGuard {
     state: StateStore,
@@ -90,7 +96,9 @@ struct EconomicsStatusSnapshotGuard {
 
 impl EconomicsStatusSnapshotGuard {
     fn new(state: StateStore, run_id: String, economics: RunEconomicsRecorder) -> Result<Self> {
-        state.record_status_source_snapshot(&run_id, "economics", || economics.snapshot())?;
+        state.record_status_source_snapshot(&run_id, "economics", || {
+            economics.snapshot_in_memory()
+        })?;
         Ok(Self {
             state,
             run_id,
@@ -103,7 +111,9 @@ impl Drop for EconomicsStatusSnapshotGuard {
     fn drop(&mut self) {
         let _ = self
             .state
-            .record_status_source_snapshot(&self.run_id, "economics", || self.economics.snapshot());
+            .record_status_source_snapshot(&self.run_id, "economics", || {
+                self.economics.snapshot_in_memory()
+            });
     }
 }
 
@@ -163,10 +173,19 @@ enum IntegrationMergeFaultStage {
 }
 
 #[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CockpitWorkerFaultStage {
+    AfterExternalStartBeforeReadyEvidence,
+    AfterDirectWrapperStartBeforeCollection,
+}
+
+#[cfg(test)]
 thread_local! {
     static RUN_LAUNCH_FAULT: std::cell::RefCell<Option<RunLaunchFaultStage>> =
         const { std::cell::RefCell::new(None) };
     static INTEGRATION_MERGE_FAULT: std::cell::RefCell<Option<IntegrationMergeFaultStage>> =
+        const { std::cell::RefCell::new(None) };
+    static COCKPIT_WORKER_FAULT: std::cell::RefCell<Option<CockpitWorkerFaultStage>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -196,6 +215,24 @@ fn inject_integration_merge_fault(stage: IntegrationMergeFaultStage) {
 #[cfg(test)]
 fn take_integration_merge_fault(stage: IntegrationMergeFaultStage) -> bool {
     INTEGRATION_MERGE_FAULT.with(|fault| {
+        let mut fault = fault.borrow_mut();
+        if *fault == Some(stage) {
+            *fault = None;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(test)]
+fn inject_cockpit_worker_fault(stage: CockpitWorkerFaultStage) {
+    COCKPIT_WORKER_FAULT.with(|fault| *fault.borrow_mut() = Some(stage));
+}
+
+#[cfg(test)]
+fn take_cockpit_worker_fault(stage: CockpitWorkerFaultStage) -> bool {
+    COCKPIT_WORKER_FAULT.with(|fault| {
         let mut fault = fault.borrow_mut();
         if *fault == Some(stage) {
             *fault = None;
@@ -420,6 +457,45 @@ struct ValidWorkerAttempt {
     _terminal_guard: Option<WorkerAttemptTerminalGuard>,
 }
 
+struct RecoveredCockpitResultData {
+    ledger: WorkerAttemptLedger,
+    output_path: PathBuf,
+    worktree: PathBuf,
+    output: serde_json::Value,
+    usage: crate::agent::Usage,
+}
+
+struct RecoveredCockpitWorkerAttempt {
+    attempt: ValidWorkerAttempt,
+    usage: crate::agent::Usage,
+}
+
+struct RecoveredCockpitRepairAttempt {
+    ledger: WorkerAttemptLedger,
+    output_path: PathBuf,
+    worktree: PathBuf,
+    result: RepairResult,
+    usage: crate::agent::Usage,
+}
+
+fn cockpit_resource_as_start_intent(
+    resource: CockpitWorkerResourceRecord,
+) -> workflow_events::CockpitWorkerStartIntentPayload {
+    workflow_events::CockpitWorkerStartIntentPayload {
+        adapter: "herdr".to_string(),
+        mode: CockpitMode::Herdr.as_str().to_string(),
+        slice_id: resource.slice_id,
+        attempt: resource.attempt,
+        launch_id: resource.launch_id,
+        launch_stem: resource.launch_stem,
+        launch_identity: resource.launch_identity,
+        source_of_truth: resource.source_of_truth,
+        resource_kind: resource.resource_kind,
+        resource_identity: resource.resource_identity,
+        result_path: resource.result_path,
+    }
+}
+
 enum WorkerAttemptRunResult {
     Valid(Box<ValidWorkerAttempt>),
     Continue,
@@ -533,6 +609,21 @@ struct AgentLaunchIncidentContext<'a> {
 enum CockpitWorkerJobError {
     Fallback(String),
     Worker(anyhow::Error),
+}
+
+fn wrapper_collection_terminal_source<T>(result: &Result<T>, pid: u32) -> Option<&'static str> {
+    if result.is_ok() {
+        return Some("wrapper_result_published");
+    }
+    (!crate::workflow::shell::supervised_process_group_exists(pid))
+        .then_some("wrapper_process_group_absent_after_collection")
+}
+
+struct CockpitWorkerStartResource<'a> {
+    source_of_truth: &'a str,
+    kind: &'a str,
+    identity: &'a str,
+    result_path: &'a Path,
 }
 
 impl WorkerAttemptContext {
@@ -1490,7 +1581,7 @@ impl Manager {
             outcome.observation_metrics.event_bytes,
             outcome.observation_metrics.state_write_count,
             outcome.supervisor_poll_count,
-        );
+        )?;
         match outcome.result {
             Ok(data) => {
                 let duration = started_at.elapsed().saturating_sub(operator_pause);
@@ -1506,7 +1597,7 @@ impl Manager {
                     operator_pause,
                     Some(&data.usage),
                     "",
-                ));
+                ))?;
                 self.record_contract_warnings(&context, &runner_name, &data.contract_warnings);
                 Ok(data)
             }
@@ -1524,7 +1615,7 @@ impl Manager {
                     operator_pause,
                     None,
                     &error,
-                ));
+                ))?;
                 Err(err)
             }
         }
@@ -1546,15 +1637,10 @@ impl Manager {
         let Some(spec) = runner.pi_command_spec() else {
             return self.run_recorded_agent_job(runner, job, cancel, context, economics, call);
         };
-        if cockpit_mode == CockpitMode::Direct {
-            return self.run_recorded_agent_job(runner, job, cancel, context, economics, call);
-        }
-
         let kind = job.kind.clone();
         let runner_name = runner.name().to_string();
         let runner_metadata = runner.metadata();
         let started_at = Instant::now();
-        let direct_runner = runner.clone();
         let run = run.clone();
         let output_path = output_path.to_path_buf();
         let context_for_job = context.clone();
@@ -1564,7 +1650,6 @@ impl Manager {
             context.clone(),
             move |job, cancel, events| {
                 self.run_herdr_worker_or_direct(
-                    direct_runner,
                     spec,
                     job,
                     cancel,
@@ -1582,7 +1667,7 @@ impl Manager {
             outcome.observation_metrics.event_bytes,
             outcome.observation_metrics.state_write_count,
             outcome.supervisor_poll_count,
-        );
+        )?;
         match outcome.result {
             Ok(data) => {
                 let duration = started_at.elapsed().saturating_sub(operator_pause);
@@ -1598,7 +1683,7 @@ impl Manager {
                     operator_pause,
                     Some(&data.usage),
                     "",
-                ));
+                ))?;
                 self.record_contract_warnings(&context, &runner_name, &data.contract_warnings);
                 Ok(data)
             }
@@ -1616,7 +1701,7 @@ impl Manager {
                     operator_pause,
                     None,
                     &error,
-                ));
+                ))?;
                 Err(err)
             }
         }
@@ -1625,7 +1710,6 @@ impl Manager {
     #[allow(clippy::too_many_arguments)]
     fn run_herdr_worker_or_direct(
         &self,
-        direct_runner: Arc<dyn Runner>,
         spec: PiCommandSpec,
         job: Job,
         cancel: CancellationToken,
@@ -1663,10 +1747,615 @@ impl Manager {
             Ok(data) => Ok(data),
             Err(CockpitWorkerJobError::Fallback(message)) => {
                 self.record_cockpit_worker_fallback(run, context, cockpit_mode, &message)?;
-                direct_runner.run(job, cancel, events)
+                self.run_durable_direct_wrapper_job(
+                    &spec,
+                    &job,
+                    cancel,
+                    events,
+                    context,
+                    run,
+                    output_path,
+                )
             }
             Err(CockpitWorkerJobError::Worker(err)) => Err(err),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_durable_direct_wrapper_job(
+        &self,
+        spec: &PiCommandSpec,
+        job: &Job,
+        cancel: CancellationToken,
+        events: Option<RunnerEventSink>,
+        context: &WorkerAttemptContext,
+        run: &Run,
+        output_path: &Path,
+    ) -> Result<crate::agent::ResultData> {
+        let store = artifact::Store::new(&run.repo_path);
+        let artifacts = store.pi_wrapper_artifacts_for_output_path(output_path)?;
+        prepare_pi_wrapper_artifacts(spec, job, &artifacts)?;
+        let resource_identity = artifacts.status_path.to_string_lossy().to_string();
+        self.record_cockpit_worker_start_intent(
+            run,
+            context,
+            CockpitMode::Direct,
+            CockpitWorkerStartResource {
+                source_of_truth: "kd_direct_wrapper_artifacts",
+                kind: "wrapper_status_path",
+                identity: &resource_identity,
+                result_path: &artifacts.result_path,
+            },
+        )?;
+
+        let mut wrapper = match Command::new("/bin/sh").arg(&artifacts.wrapper_path).spawn() {
+            Ok(wrapper) => wrapper,
+            Err(err) => {
+                self.record_cockpit_resource_terminal(
+                    run,
+                    context,
+                    "cockpit_worker_terminal_observed",
+                    "direct_wrapper_before_external_start",
+                )?;
+                return Err(err).context("start durable direct Pi wrapper");
+            }
+        };
+        let pid = match wait_for_pi_wrapper_launch(&artifacts, Duration::from_secs(5), &events) {
+            Ok(pid) => pid,
+            Err(PiWrapperLaunchError::BeforePi(message)) => {
+                let _ = wrapper.wait();
+                self.record_cockpit_resource_terminal(
+                    run,
+                    context,
+                    "cockpit_worker_terminal_observed",
+                    "direct_wrapper_before_external_start",
+                )?;
+                bail!(message);
+            }
+            Err(err) => {
+                // The durable start intent remains unresolved. Recovery must
+                // inspect wrapper status/result evidence before another launch.
+                return Err(err.into());
+            }
+        };
+        #[cfg(test)]
+        if take_cockpit_worker_fault(
+            CockpitWorkerFaultStage::AfterDirectWrapperStartBeforeCollection,
+        ) {
+            // Dropping a Child does not stop it. Reap asynchronously so the test
+            // models daemon loss without leaking a zombie into the test process.
+            thread::spawn(move || {
+                let _ = wrapper.wait();
+            });
+            return Err(anyhow!(
+                "injected crash after durable direct wrapper start before collection"
+            ));
+        }
+        let result = collect_pi_wrapper_result(job, &artifacts, cancel, events, pid);
+        let _ = wrapper.wait();
+        if let Some(source_of_truth) = wrapper_collection_terminal_source(&result, pid) {
+            self.record_cockpit_resource_terminal(
+                run,
+                context,
+                "cockpit_worker_terminal_observed",
+                source_of_truth,
+            )?;
+        }
+        if result.is_ok() {
+            self.record_cockpit_resource_terminal(
+                run,
+                context,
+                "cockpit_worker_result_consumed",
+                "validated_wrapper_result_artifact",
+            )?;
+        }
+        result
+    }
+
+    fn record_cockpit_worker_start_intent(
+        &self,
+        run: &Run,
+        context: &WorkerAttemptContext,
+        mode: CockpitMode,
+        resource: CockpitWorkerStartResource<'_>,
+    ) -> Result<()> {
+        self.state.record_workflow_event(
+            &run.id,
+            &workflow_events::CockpitWorkerStartIntentPayload {
+                adapter: "herdr".to_string(),
+                mode: mode.as_str().to_string(),
+                slice_id: context.slice_id.clone(),
+                attempt: context.attempt,
+                launch_id: context.launch_id,
+                launch_stem: context.launch_stem.clone().unwrap_or_default(),
+                launch_identity: context.cockpit_launch_identity(),
+                source_of_truth: resource.source_of_truth.to_string(),
+                resource_kind: resource.kind.to_string(),
+                resource_identity: resource.identity.to_string(),
+                result_path: resource.result_path.to_string_lossy().to_string(),
+            },
+        )
+    }
+
+    fn unresolved_cockpit_worker_start(
+        &self,
+        run_id: &str,
+        slice_id: &str,
+    ) -> Result<Option<workflow_events::CockpitWorkerStartIntentPayload>> {
+        Ok(self
+            .state
+            .list_cockpit_worker_resources(run_id)?
+            .into_iter()
+            .rev()
+            .find(|resource| resource.slice_id == slice_id && resource.terminal_state.is_empty())
+            .map(cockpit_resource_as_start_intent))
+    }
+
+    fn recoverable_cockpit_worker_result_start(
+        &self,
+        run_id: &str,
+        slice_id: &str,
+    ) -> Result<Option<workflow_events::CockpitWorkerStartIntentPayload>> {
+        let recoverable_launches = self
+            .state
+            .list_worker_attempt_ledger(run_id, slice_id)?
+            .into_iter()
+            .filter(|ledger| matches!(ledger.state.as_str(), "running" | "interrupted"))
+            .map(|ledger| ledger.launch_id)
+            .collect::<BTreeSet<_>>();
+        Ok(self
+            .state
+            .list_cockpit_worker_resources(run_id)?
+            .into_iter()
+            .rev()
+            .find(|resource| {
+                resource.slice_id == slice_id
+                    && resource
+                        .launch_id
+                        .is_some_and(|launch_id| recoverable_launches.contains(&launch_id))
+                    && !resource.result_path.is_empty()
+                    && Path::new(&resource.result_path).exists()
+            })
+            .map(cockpit_resource_as_start_intent))
+    }
+
+    fn recover_cockpit_result_data(
+        &self,
+        run: &Run,
+        scope_id: &str,
+        intent: &workflow_events::CockpitWorkerStartIntentPayload,
+        compiled_fallback_schema: &str,
+        recovery_job_kind: &str,
+    ) -> Result<Option<RecoveredCockpitResultData>> {
+        if intent.result_path.is_empty() {
+            return Ok(None);
+        }
+        let launch_id = intent.launch_id.ok_or_else(|| {
+            anyhow!(
+                "cockpit result {} has no durable worker launch id",
+                intent.result_path
+            )
+        })?;
+        let ledger = self
+            .state
+            .list_worker_attempt_ledger(&run.id, scope_id)?
+            .into_iter()
+            .find(|ledger| ledger.launch_id == launch_id)
+            .ok_or_else(|| anyhow!("cockpit result references missing launch {launch_id}"))?;
+        let ordinal_matches = if ledger.kind == "integration-repair" {
+            ledger.repair_ordinal == intent.attempt
+        } else {
+            ledger.worker_retry_ordinal == intent.attempt
+        };
+        if ledger.output_stem != intent.launch_stem || !ordinal_matches {
+            bail!(
+                "cockpit result launch identity does not match durable worker ledger {launch_id}"
+            );
+        }
+        let store = artifact::Store::new(&run.repo_path);
+        let output_path = store.output_path(&run.id, &format!("{}.json", ledger.output_stem));
+        let result_data = match intent.resource_kind.as_str() {
+            "herdr_agent_name" => {
+                if !Path::new(&intent.result_path).exists() {
+                    return Ok(None);
+                }
+                let artifacts = store.pi_tui_worker_artifacts_for_output_path(&output_path)?;
+                if artifacts.result_path.as_path() != Path::new(&intent.result_path) {
+                    bail!("cockpit TUI result path does not match durable launch artifacts");
+                }
+                let expected = match (
+                    ledger.result_contract_source.as_str(),
+                    ledger.result_contract_schema_version,
+                ) {
+                    (KHAZAD_WORKER_RESULT_SOURCE_V2, 2) => {
+                        PiTuiWorkerResultContract::current(&ledger.result_contract_sha256)
+                    }
+                    (crate::agent::KHAZAD_WORKER_RESULT_SOURCE_V1, 1) | ("legacy_pre_v2", 1) => {
+                        PiTuiWorkerResultContract::legacy_v1(&ledger.result_contract_sha256)
+                    }
+                    (source, version) => bail!(
+                        "worker launch {launch_id} has no compatible durable TUI result contract ({source:?}, version {version})"
+                    ),
+                };
+                parse_pi_tui_worker_result_artifact(&artifacts, &expected)?
+            }
+            "wrapper_status_path" => {
+                let artifacts = store.pi_wrapper_artifacts_for_output_path(&output_path)?;
+                if artifacts.result_path.as_path() != Path::new(&intent.result_path) {
+                    bail!("cockpit wrapper result path does not match durable launch artifacts");
+                }
+                let (require_hash, mut expected_sha256) = match (
+                    ledger.result_contract_source.as_str(),
+                    ledger.result_contract_schema_version,
+                ) {
+                    ("khazad_owned_wrapper_artifacts", 1) | (KHAZAD_WORKER_RESULT_SOURCE_V2, 2) => {
+                        (true, ledger.result_contract_sha256.clone())
+                    }
+                    ("legacy_pre_v2", 1) => (false, String::new()),
+                    (source, version) => bail!(
+                        "worker launch {launch_id} has no compatible durable wrapper result contract ({source:?}, version {version})"
+                    ),
+                };
+                if !artifacts.result_path.exists() {
+                    let recovery_schema = if artifacts.result_schema_path.exists() {
+                        std::fs::read_to_string(&artifacts.result_schema_path).with_context(
+                            || {
+                                format!(
+                                    "read persisted wrapper result schema {}",
+                                    artifacts.result_schema_path.display()
+                                )
+                            },
+                        )?
+                    } else {
+                        // Compatibility for wrapper launches created just before
+                        // schema persistence shipped. This fallback is valid only
+                        // while the compiled bytes still attest to the ledger.
+                        compiled_fallback_schema.to_string()
+                    };
+                    let recovery_sha256 =
+                        format!("{:x}", Sha256::digest(recovery_schema.as_bytes()));
+                    if require_hash && recovery_sha256 != expected_sha256 {
+                        bail!(
+                            "persisted wrapper schema hash mismatch for launch {launch_id}: durable launch expected {expected_sha256}, recovery schema has {recovery_sha256}"
+                        );
+                    }
+                    if !require_hash {
+                        expected_sha256 = recovery_sha256;
+                    }
+                    let config = store.read_config()?;
+                    let recovery_job = Job {
+                        kind: recovery_job_kind.to_string(),
+                        prompt: String::new(),
+                        cwd: PathBuf::from(&ledger.worktree),
+                        json_schema: recovery_schema,
+                        env: BTreeMap::new(),
+                        termination_grace_seconds: config.worker_termination_grace_seconds,
+                        runtime: config.runtime,
+                        raw_output_stem: None,
+                    };
+                    match recover_pi_wrapper_result_artifact(&recovery_job, &artifacts) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => return Ok(None),
+                        Err(err) => {
+                            self.state.record_workflow_event(
+                                &run.id,
+                                &workflow_events::RunIncidentPayload::warning(
+                                    "wrapper_result_recovery_failed",
+                                    format!(
+                                        "could not reconstruct terminal wrapper result for launch {launch_id}: {err:#}"
+                                    ),
+                                )
+                                .with_retryable(true)
+                                .with_operator_action_required(false)
+                                .with_extra("slice_id", scope_id)
+                                .with_extra("attempt", intent.attempt)
+                                .with_extra("launch_id", launch_id)
+                                .with_extra("launch_identity", intent.launch_identity)
+                                .with_extra("status_path", &intent.resource_identity)
+                                .with_extra("result_path", &intent.result_path),
+                            )?;
+                            return Ok(None);
+                        }
+                    }
+                }
+                parse_pi_wrapper_result_artifact(
+                    &artifacts.result_path,
+                    &expected_sha256,
+                    require_hash,
+                )?
+            }
+            resource_kind => {
+                bail!("cockpit result uses unsupported resource kind {resource_kind:?}")
+            }
+        };
+        let usage = result_data.usage;
+        let output = result_data
+            .output
+            .context("recovered cockpit worker result omitted output")?;
+        let worktree = PathBuf::from(&ledger.worktree);
+        if !worktree.exists() {
+            let _git_lock = WORKTREE_ADD_LOCK
+                .lock()
+                .expect("worktree add mutex poisoned");
+            gitutil::worktree_prune(&run.repo_path)?;
+            gitutil::worktree_add_existing(&run.repo_path, &worktree, &ledger.branch)
+                .context("restore recovered worker-result worktree")?;
+        }
+        Ok(Some(RecoveredCockpitResultData {
+            ledger,
+            output_path,
+            worktree,
+            output,
+            usage,
+        }))
+    }
+
+    fn recover_cockpit_worker_result(
+        &self,
+        run: &Run,
+        slice: &Slice,
+        intent: &workflow_events::CockpitWorkerStartIntentPayload,
+    ) -> Result<Option<RecoveredCockpitWorkerAttempt>> {
+        let Some(recovered) = self.recover_cockpit_result_data(
+            run,
+            &slice.id,
+            intent,
+            WORKER_RESULT_SCHEMA,
+            "slice-worker",
+        )?
+        else {
+            return Ok(None);
+        };
+        let worker_result =
+            decode_worker_result_wire(recovered.output)?.into_domain(WorkerResultAuthority {
+                slice_id: slice.id.clone(),
+                attempt: intent.attempt,
+                launch_id: recovered.ledger.launch_id,
+            });
+        validate_worker_result(&worker_result, slice)?;
+        Ok(Some(RecoveredCockpitWorkerAttempt {
+            attempt: ValidWorkerAttempt {
+                result: worker_result,
+                launch_id: recovered.ledger.launch_id,
+                launch_stem: recovered.ledger.output_stem,
+                branch: recovered.ledger.branch,
+                worktree: recovered.worktree,
+                output_path: recovered.output_path,
+                _terminal_guard: None,
+            },
+            usage: recovered.usage,
+        }))
+    }
+
+    fn recover_cockpit_integration_repair_result(
+        &self,
+        run: &Run,
+        intent: &workflow_events::CockpitWorkerStartIntentPayload,
+        trigger: &str,
+    ) -> Result<Option<RecoveredCockpitRepairAttempt>> {
+        let Some(recovered) = self.recover_cockpit_result_data(
+            run,
+            INTEGRATION_REPAIR_SCOPE_ID,
+            intent,
+            REPAIR_RESULT_SCHEMA,
+            "integration-repair",
+        )?
+        else {
+            return Ok(None);
+        };
+        let result =
+            decode_repair_result_wire(recovered.output)?.into_domain(RepairResultAuthority {
+                trigger: trigger.to_string(),
+                attempt: recovered.ledger.repair_ordinal,
+                launch_id: recovered.ledger.launch_id,
+            });
+        validate_repair_result(&result)?;
+        Ok(Some(RecoveredCockpitRepairAttempt {
+            ledger: recovered.ledger,
+            output_path: recovered.output_path,
+            worktree: recovered.worktree,
+            result,
+            usage: recovered.usage,
+        }))
+    }
+
+    fn record_reconciled_wrapper_terminal(
+        &self,
+        run: &Run,
+        intent: &workflow_events::CockpitWorkerStartIntentPayload,
+        outcome: &str,
+    ) -> Result<()> {
+        self.state.record_workflow_event(
+            &run.id,
+            &workflow_events::RunIncidentPayload::warning(
+                "cockpit_worker_terminal_observed",
+                format!(
+                    "wrapper resource {} reached {outcome}; a new launch may be allocated without duplicating the prior Pi process",
+                    intent.resource_identity
+                ),
+            )
+            .with_retryable(true)
+            .with_operator_action_required(false)
+            .with_extra("launch_outcome", outcome)
+            .with_extra("slice_id", &intent.slice_id)
+            .with_extra("attempt", intent.attempt)
+            .with_extra("launch_id", intent.launch_id)
+            .with_extra("launch_stem", &intent.launch_stem)
+            .with_extra("launch_identity", intent.launch_identity)
+            .with_extra("resource_kind", &intent.resource_kind)
+            .with_extra("resource_identity", &intent.resource_identity)
+            .with_extra("implementation_budget_consumed", false)
+            .with_extra("agent_call_started", false)
+            .with_extra("source_of_truth", "wrapper_status_artifact"),
+        )
+    }
+
+    fn try_reconcile_cockpit_worker_start(
+        &self,
+        run: &Run,
+        intent: &workflow_events::CockpitWorkerStartIntentPayload,
+    ) -> Result<bool> {
+        if !intent.result_path.is_empty() && Path::new(&intent.result_path).exists() {
+            return Ok(false);
+        }
+        if intent.resource_kind == "wrapper_status_path" {
+            let status_path = Path::new(&intent.resource_identity);
+            if !status_path.exists() {
+                return Ok(false);
+            }
+            let status: serde_json::Value = artifact::read_json(status_path)?;
+            let state = status.get("state").and_then(serde_json::Value::as_str);
+            return match state {
+                Some("handoff_failed" | "setup_failed") => {
+                    self.record_reconciled_wrapper_terminal(run, intent, "DefinitelyNotStarted")?;
+                    Ok(true)
+                }
+                Some("finished") => {
+                    self.record_reconciled_wrapper_terminal(run, intent, "Finished")?;
+                    Ok(true)
+                }
+                Some("launched") => {
+                    let Some(pid) = status
+                        .get("pid")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|pid| u32::try_from(pid).ok())
+                        .filter(|pid| *pid > 0 && *pid <= i32::MAX as u32)
+                    else {
+                        return Ok(false);
+                    };
+                    if crate::workflow::shell::supervised_process_group_exists(pid) {
+                        return Ok(false);
+                    }
+                    let status_age = status_path
+                        .metadata()?
+                        .modified()?
+                        .elapsed()
+                        .unwrap_or_default();
+                    if status_age < WRAPPER_TERMINAL_STATUS_GRACE {
+                        return Ok(false);
+                    }
+                    // The process-group identity written by the wrapper is
+                    // authoritative execution evidence. Once that group is
+                    // absent beyond the finalization grace, Pi is terminal even
+                    // if the wrapper crashed before writing its final status.
+                    // Recheck result publication immediately before resolving.
+                    if !intent.result_path.is_empty() && Path::new(&intent.result_path).exists() {
+                        return Ok(false);
+                    }
+                    self.record_reconciled_wrapper_terminal(
+                        run,
+                        intent,
+                        "ProcessGroupAbsentAfterGrace",
+                    )?;
+                    Ok(true)
+                }
+                Some("starting") | None => Ok(false),
+                Some(other) => bail!("wrapper status reported unknown state {other:?}"),
+            };
+        }
+        if intent.resource_kind != "herdr_agent_name" {
+            return Ok(false);
+        }
+        let reconciliation = reconcile_default_tui_worker_agent(&intent.resource_identity)
+            .map_err(|err| anyhow!(err.message))?;
+        // Result publication is atomic. Rechecking after the agent is proven
+        // absent closes the race where submission wins immediately before stop.
+        if !intent.result_path.is_empty() && Path::new(&intent.result_path).exists() {
+            return Ok(false);
+        }
+        let (outcome, pane_id) = match reconciliation {
+            CockpitResourceReconciliation::Closed { pane_id } => ("PresentationClosed", pane_id),
+            CockpitResourceReconciliation::Absent => ("PresentationAbsent", String::new()),
+        };
+        let already_recorded = self.state.get_events(&run.id, 10_000)?.iter().any(|event| {
+            event.typ == workflow_events::RUN_INCIDENT
+                && event.payload["kind"] == "cockpit_worker_reconciliation_attempted"
+                && event.payload["launch_identity"].as_u64() == Some(intent.launch_identity as u64)
+                && event.payload["launch_outcome"] == outcome
+        });
+        if !already_recorded {
+            self.state.record_workflow_event(
+                &run.id,
+                &workflow_events::RunIncidentPayload::warning(
+                    "cockpit_worker_reconciliation_attempted",
+                    format!(
+                        "Herdr presentation resource {} is {outcome}, but presentation state cannot prove the Pi process terminal; launch ownership remains unresolved",
+                        intent.resource_identity
+                    ),
+                )
+                .with_retryable(false)
+                .with_operator_action_required(true)
+                .with_extra("launch_outcome", outcome)
+                .with_extra("slice_id", &intent.slice_id)
+                .with_extra("launch_id", intent.launch_id)
+                .with_extra("launch_stem", &intent.launch_stem)
+                .with_extra("launch_identity", intent.launch_identity)
+                .with_extra("resource_kind", &intent.resource_kind)
+                .with_extra("resource_identity", &intent.resource_identity)
+                .with_extra("pane_id", pane_id)
+                .with_extra("implementation_budget_consumed", false)
+                .with_extra("agent_call_started", false)
+                .with_extra("source_of_truth", "herdr_presentation_only"),
+            )?;
+        }
+        Ok(false)
+    }
+
+    fn record_stale_retained_pane_cleanup(
+        &self,
+        run: &Run,
+        stale_pane_ids: &[String],
+    ) -> Result<()> {
+        if stale_pane_ids.is_empty() {
+            return Ok(());
+        }
+        for resource in self
+            .state
+            .list_cockpit_worker_resources(&run.id)?
+            .into_iter()
+            .filter(|resource| stale_pane_ids.contains(&resource.pane_id))
+        {
+            self.state.record_workflow_event(
+                &run.id,
+                &workflow_events::RunIncidentPayload::warning(
+                    "cockpit_worker_reconciliation_attempted",
+                    format!(
+                        "Herdr live layout no longer contains retained pane {}; clearing presentation identity without changing process lifecycle authority",
+                        resource.pane_id
+                    ),
+                )
+                .with_retryable(false)
+                .with_operator_action_required(false)
+                .with_extra("launch_outcome", "PresentationAbsent")
+                .with_extra("slice_id", &resource.slice_id)
+                .with_extra("launch_id", resource.launch_id)
+                .with_extra("launch_stem", &resource.launch_stem)
+                .with_extra("launch_identity", resource.launch_identity)
+                .with_extra("resource_kind", &resource.resource_kind)
+                .with_extra("resource_identity", &resource.resource_identity)
+                .with_extra("pane_id", &resource.pane_id)
+                .with_extra("source_of_truth", "herdr_live_layout_inspection"),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn retained_cockpit_worker_panes(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<CockpitRetainedWorkerPane>> {
+        Ok(self
+            .state
+            .list_cockpit_worker_resources(run_id)?
+            .into_iter()
+            .filter(|resource| {
+                !resource.pane_id.is_empty() && !resource.worker_slot_name.is_empty()
+            })
+            .map(|resource| CockpitRetainedWorkerPane {
+                pane_id: resource.pane_id,
+                slot_name: resource.worker_slot_name,
+            })
+            .collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1689,12 +2378,45 @@ impl Manager {
             .map_err(|err| CockpitWorkerJobError::Fallback(err.to_string()))?;
         let wrapper_command = prepare_pi_wrapper_artifacts(spec, job, &artifacts)
             .map_err(|err| CockpitWorkerJobError::Fallback(err.to_string()))?;
+        let launch_id = context.launch_id.ok_or_else(|| {
+            CockpitWorkerJobError::Worker(anyhow!(
+                "cockpit wrapper start requires durable worker launch identity"
+            ))
+        })?;
+        let schema_sha256 = format!("{:x}", Sha256::digest(job.json_schema.as_bytes()));
+        self.state
+            .bind_worker_result_contract(
+                &run.id,
+                launch_id,
+                "khazad_owned_wrapper_artifacts",
+                1,
+                &schema_sha256,
+            )
+            .map_err(CockpitWorkerJobError::Worker)?;
         let command = worker_activity_pane_command(
             &wrapper_command,
             &artifacts.stdout_path,
             &artifacts.status_path,
             &artifacts.exit_path,
         );
+        let retained_worker_panes = self
+            .retained_cockpit_worker_panes(&run.id)
+            .map_err(CockpitWorkerJobError::Worker)?;
+        if !matches!(cockpit_mode, CockpitMode::Direct) {
+            let resource_identity = artifacts.status_path.to_string_lossy().to_string();
+            self.record_cockpit_worker_start_intent(
+                run,
+                context,
+                cockpit_mode,
+                CockpitWorkerStartResource {
+                    source_of_truth: "kd_artifact_files",
+                    kind: "wrapper_status_path",
+                    identity: &resource_identity,
+                    result_path: &artifacts.result_path,
+                },
+            )
+            .map_err(CockpitWorkerJobError::Worker)?;
+        }
         let worker_request = CockpitWorkerPaneRequest {
             run_id: run.id.clone(),
             slice_id: context.slice_id.clone(),
@@ -1709,6 +2431,7 @@ impl Manager {
                     "kd_artifacts".to_string(),
                 ),
             ],
+            retained_worker_panes,
         };
         let opened = match open_default_worker_pane(
             run,
@@ -1718,43 +2441,92 @@ impl Manager {
         ) {
             Ok(CockpitWorkerLaunch::Opened(opened)) => opened,
             Ok(CockpitWorkerLaunch::SkippedDirect) => {
+                self.record_cockpit_resource_terminal(
+                    run,
+                    context,
+                    "cockpit_worker_terminal_observed",
+                    "direct_mode_before_external_start",
+                )
+                .map_err(CockpitWorkerJobError::Worker)?;
                 return Err(CockpitWorkerJobError::Fallback(
                     "cockpit mode resolved to direct before worker pane launch".to_string(),
                 ));
             }
-            Err(unavailable) => {
+            Err(CockpitWorkerLaunchError::DefinitelyNotStarted(unavailable)) => {
+                self.record_cockpit_resource_terminal(
+                    run,
+                    context,
+                    "cockpit_worker_terminal_observed",
+                    "definitely_not_started",
+                )
+                .map_err(CockpitWorkerJobError::Worker)?;
+                return Err(CockpitWorkerJobError::Fallback(unavailable.message));
+            }
+            Err(CockpitWorkerLaunchError::StartUncertain(unavailable)) => {
+                self.record_cockpit_start_unknown(
+                    run,
+                    context,
+                    cockpit_mode,
+                    &unavailable.message,
+                    "kd_artifact_files",
+                )
+                .map_err(CockpitWorkerJobError::Worker)?;
                 return Err(CockpitWorkerJobError::Worker(anyhow!(
                     "Herdr worker pane launch is uncertain; refusing direct fallback under the same launch identity: {}",
                     unavailable.message
                 )));
             }
         };
-        self.state
-            .record_workflow_event(
-                &run.id,
-                &workflow_events::CockpitWorkerReadyPayload {
-                    adapter: opened.adapter,
-                    mode: opened.mode.as_str().to_string(),
-                    workspace: opened.workspace_label,
-                    pane: opened.pane_label,
-                    pane_id: opened.pane_id,
-                    slice_id: context.slice_id.clone(),
-                    attempt: context.attempt,
-                    launch_id: context.launch_id,
-                    launch_stem: context.launch_stem.clone().unwrap_or_default(),
-                    launch_identity: context.cockpit_launch_identity(),
-                    terminal_id: String::new(),
-                    agent_name: String::new(),
-                    layout_planner: "cockpit_layout_v2".to_string(),
-                    worker_slot_name: opened.slot_name,
-                    worker_slot_index: opened.slot_index,
-                    worker_region: opened.slot_region,
-                    source_of_truth: "kd_artifact_files".to_string(),
-                },
-            )
-            .map_err(CockpitWorkerJobError::Worker)?;
+        if let Err(err) =
+            self.record_stale_retained_pane_cleanup(run, &opened.stale_retained_pane_ids)
+        {
+            eprintln!(
+                "khazad-doom: wrapper worker started, but stale cockpit pane cleanup evidence could not be persisted: {err:#}"
+            );
+        }
+        let ready_payload = |launch_outcome: &str| workflow_events::CockpitWorkerReadyPayload {
+            adapter: opened.adapter.clone(),
+            mode: opened.mode.as_str().to_string(),
+            workspace: opened.workspace_label.clone(),
+            pane: opened.pane_label.clone(),
+            pane_id: opened.pane_id.clone(),
+            slice_id: context.slice_id.clone(),
+            attempt: context.attempt,
+            launch_id: context.launch_id,
+            launch_stem: context.launch_stem.clone().unwrap_or_default(),
+            launch_identity: context.cockpit_launch_identity(),
+            terminal_id: String::new(),
+            agent_name: String::new(),
+            layout_planner: "cockpit_layout_v2".to_string(),
+            worker_slot_name: opened.slot_name.clone(),
+            worker_slot_index: opened.slot_index,
+            worker_region: opened.slot_region.clone(),
+            source_of_truth: "kd_artifact_files".to_string(),
+            launch_outcome: launch_outcome.to_string(),
+            warnings: Vec::new(),
+        };
+        if let Err(err) = self
+            .state
+            .record_workflow_event(&run.id, &ready_payload("StartPending"))
+        {
+            eprintln!(
+                "khazad-doom: worker pane opened for run {} but pending cockpit evidence could not be persisted: {err:#}",
+                run.id
+            );
+        }
         let pid = match wait_for_pi_wrapper_launch(&artifacts, Duration::from_secs(5), &events) {
-            Ok(pid) => pid,
+            Ok(pid) => {
+                if let Err(err) = self
+                    .state
+                    .record_workflow_event(&run.id, &ready_payload("Started"))
+                {
+                    eprintln!(
+                        "khazad-doom: Pi started for run {} but cockpit start evidence could not be persisted: {err:#}",
+                        run.id
+                    );
+                }
+                pid
+            }
             Err(err) if cancel.is_cancelled() => {
                 return Err(CockpitWorkerJobError::Worker(err.into()));
             }
@@ -1762,11 +2534,45 @@ impl Manager {
                 return Err(CockpitWorkerJobError::Fallback(message));
             }
             Err(err @ PiWrapperLaunchError::LaunchUncertain(_)) => {
+                self.record_cockpit_start_unknown(
+                    run,
+                    context,
+                    cockpit_mode,
+                    &err.to_string(),
+                    "kd_artifact_files",
+                )
+                .map_err(CockpitWorkerJobError::Worker)?;
                 return Err(CockpitWorkerJobError::Worker(err.into()));
             }
         };
-        collect_pi_wrapper_result(job, &artifacts, cancel, events, pid)
-            .map_err(CockpitWorkerJobError::Worker)
+        let result = collect_pi_wrapper_result(job, &artifacts, cancel, events, pid);
+        if let Some(source_of_truth) = wrapper_collection_terminal_source(&result, pid)
+            && let Err(err) = self.record_cockpit_resource_terminal(
+                run,
+                context,
+                "cockpit_worker_terminal_observed",
+                source_of_truth,
+            )
+        {
+            eprintln!(
+                "khazad-doom: wrapper worker launch {} terminated but its cockpit lifecycle evidence could not be persisted: {err:#}",
+                context.cockpit_launch_identity()
+            );
+        }
+        if result.is_ok()
+            && let Err(err) = self.record_cockpit_resource_terminal(
+                run,
+                context,
+                "cockpit_worker_result_consumed",
+                "validated_wrapper_result_artifact",
+            )
+        {
+            eprintln!(
+                "khazad-doom: wrapper worker launch {} published a validated result but its consumption evidence could not be persisted: {err:#}",
+                context.cockpit_launch_identity()
+            );
+        }
+        result.map_err(CockpitWorkerJobError::Worker)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1784,7 +2590,7 @@ impl Manager {
         if cancel.is_cancelled() {
             return Err(CockpitWorkerJobError::Worker(anyhow!("job cancelled")));
         }
-        let artifacts = artifact::Store::new(&run.repo_path)
+        let mut artifacts = artifact::Store::new(&run.repo_path)
             .pi_tui_worker_artifacts_for_output_path(output_path)
             .map_err(|err| CockpitWorkerJobError::Fallback(err.to_string()))?;
         let session_name = tui_worker_session_name(
@@ -1792,8 +2598,22 @@ impl Manager {
             &context.slice_id,
             context.cockpit_launch_identity(),
         );
-        let argv = prepare_pi_tui_worker_artifacts(spec, job, &artifacts, &session_name)
+        let argv = prepare_pi_tui_worker_artifacts(spec, job, &mut artifacts, &session_name)
             .map_err(|err| CockpitWorkerJobError::Fallback(err.to_string()))?;
+        let launch_id = context.launch_id.ok_or_else(|| {
+            CockpitWorkerJobError::Worker(anyhow!(
+                "cockpit TUI start requires durable worker launch identity"
+            ))
+        })?;
+        self.state
+            .bind_worker_result_contract(
+                &run.id,
+                launch_id,
+                KHAZAD_WORKER_RESULT_SOURCE_V2,
+                2,
+                &artifacts.result_schema_sha256,
+            )
+            .map_err(CockpitWorkerJobError::Worker)?;
         let mut env = job
             .env
             .iter()
@@ -1803,11 +2623,34 @@ impl Manager {
             "KHAZAD_WORKER_RESULT_PATH".to_string(),
             artifacts.result_path.to_string_lossy().to_string(),
         ));
+        env.push((
+            "KHAZAD_RESULT_SCHEMA_PATH".to_string(),
+            artifacts.result_schema_path.to_string_lossy().to_string(),
+        ));
+        env.push((
+            "KHAZAD_RESULT_SCHEMA_SHA256".to_string(),
+            artifacts.result_schema_sha256.clone(),
+        ));
         env.push(("KHAZAD_COCKPIT_WORKER".to_string(), "1".to_string()));
         env.push((
             "KHAZAD_COCKPIT_SOURCE_OF_TRUTH".to_string(),
             "kd_tui_result_artifact".to_string(),
         ));
+        let retained_worker_panes = self
+            .retained_cockpit_worker_panes(&run.id)
+            .map_err(CockpitWorkerJobError::Worker)?;
+        self.record_cockpit_worker_start_intent(
+            run,
+            context,
+            cockpit_mode,
+            CockpitWorkerStartResource {
+                source_of_truth: "kd_tui_result_artifact",
+                kind: "herdr_agent_name",
+                identity: &session_name,
+                result_path: &artifacts.result_path,
+            },
+        )
+        .map_err(CockpitWorkerJobError::Worker)?;
         let worker_request = CockpitTuiWorkerRequest {
             run_id: run.id.clone(),
             slice_id: context.slice_id.clone(),
@@ -1817,6 +2660,7 @@ impl Manager {
             argv,
             cwd: job.cwd.clone(),
             env,
+            retained_worker_panes,
         };
         let opened = match open_default_tui_worker_agent(
             run,
@@ -1826,46 +2670,192 @@ impl Manager {
         ) {
             Ok(CockpitTuiWorkerLaunch::Opened(opened)) => opened,
             Ok(CockpitTuiWorkerLaunch::SkippedDirect) => {
+                self.record_cockpit_resource_terminal(
+                    run,
+                    context,
+                    "cockpit_worker_terminal_observed",
+                    "direct_mode_before_external_start",
+                )
+                .map_err(CockpitWorkerJobError::Worker)?;
                 return Err(CockpitWorkerJobError::Fallback(
                     "cockpit mode resolved to direct before TUI worker launch".to_string(),
                 ));
             }
-            Err(unavailable) => {
+            Err(CockpitTuiWorkerLaunchError::DefinitelyNotStarted(unavailable)) => {
+                self.record_cockpit_resource_terminal(
+                    run,
+                    context,
+                    "cockpit_worker_terminal_observed",
+                    "definitely_not_started",
+                )
+                .map_err(CockpitWorkerJobError::Worker)?;
+                return Err(CockpitWorkerJobError::Fallback(unavailable.message));
+            }
+            Err(CockpitTuiWorkerLaunchError::StartUncertain(unavailable)) => {
+                self.record_cockpit_start_unknown(
+                    run,
+                    context,
+                    cockpit_mode,
+                    &unavailable.message,
+                    "kd_tui_result_artifact",
+                )
+                .map_err(CockpitWorkerJobError::Worker)?;
                 return Err(CockpitWorkerJobError::Worker(anyhow!(
                     "Herdr TUI worker launch is uncertain; refusing direct fallback under the same launch identity: {}",
                     unavailable.message
                 )));
             }
         };
-        self.state
-            .record_workflow_event(
+        if let Err(err) =
+            self.record_stale_retained_pane_cleanup(run, &opened.stale_retained_pane_ids)
+        {
+            eprintln!(
+                "khazad-doom: TUI worker started, but stale cockpit pane cleanup evidence could not be persisted: {err:#}"
+            );
+        }
+        #[cfg(test)]
+        if take_cockpit_worker_fault(CockpitWorkerFaultStage::AfterExternalStartBeforeReadyEvidence)
+        {
+            return Err(CockpitWorkerJobError::Worker(anyhow!(
+                "injected crash after external Herdr start before ready evidence"
+            )));
+        }
+        let launch_outcome = if opened.warnings.is_empty() {
+            "Started"
+        } else {
+            "StartedWithWarnings"
+        };
+        let ready_payload = workflow_events::CockpitWorkerReadyPayload {
+            adapter: opened.adapter.clone(),
+            mode: opened.mode.as_str().to_string(),
+            workspace: opened.workspace_label.clone(),
+            pane: opened.pane_label.clone(),
+            pane_id: opened.pane_id.clone(),
+            terminal_id: opened.terminal_id.clone(),
+            agent_name: opened.agent_name.clone(),
+            slice_id: context.slice_id.clone(),
+            attempt: context.attempt,
+            launch_id: context.launch_id,
+            launch_stem: context.launch_stem.clone().unwrap_or_default(),
+            launch_identity: context.cockpit_launch_identity(),
+            layout_planner: "cockpit_layout_v2".to_string(),
+            worker_slot_name: opened.slot_name.clone(),
+            worker_slot_index: opened.slot_index,
+            worker_region: opened.slot_region.clone(),
+            source_of_truth: "kd_tui_result_artifact".to_string(),
+            launch_outcome: launch_outcome.to_string(),
+            warnings: opened.warnings.clone(),
+        };
+        let mut ready_persisted = self
+            .state
+            .record_workflow_event(&run.id, &ready_payload)
+            .is_ok();
+        for warning in &opened.warnings {
+            if let Err(err) = self.state.record_workflow_event(
                 &run.id,
-                &workflow_events::CockpitWorkerReadyPayload {
-                    adapter: opened.adapter.clone(),
-                    mode: opened.mode.as_str().to_string(),
-                    workspace: opened.workspace_label.clone(),
-                    pane: opened.pane_label.clone(),
-                    pane_id: opened.pane_id.clone(),
-                    terminal_id: opened.terminal_id.clone(),
-                    agent_name: opened.agent_name.clone(),
-                    slice_id: context.slice_id.clone(),
-                    attempt: context.attempt,
-                    launch_id: context.launch_id,
-                    launch_stem: context.launch_stem.clone().unwrap_or_default(),
-                    launch_identity: context.cockpit_launch_identity(),
-                    layout_planner: "cockpit_layout_v2".to_string(),
-                    worker_slot_name: opened.slot_name.clone(),
-                    worker_slot_index: opened.slot_index,
-                    worker_region: opened.slot_region.clone(),
-                    source_of_truth: "kd_tui_result_artifact".to_string(),
-                },
-            )
-            .map_err(CockpitWorkerJobError::Worker)?;
+                &workflow_events::RunIncidentPayload::warning(
+                    "cockpit_worker_started_with_warnings",
+                    warning,
+                )
+                .with_extra("launch_outcome", "StartedWithWarnings")
+                .with_extra("adapter", "herdr")
+                .with_extra("mode", cockpit_mode.as_str())
+                .with_extra("slice_id", &context.slice_id)
+                .with_extra("attempt", context.attempt)
+                .with_extra("launch_id", context.launch_id)
+                .with_extra("launch_stem", &context.launch_stem)
+                .with_extra("launch_identity", context.cockpit_launch_identity())
+                .with_extra("pane_id", &opened.pane_id)
+                .with_extra("agent_name", &opened.agent_name)
+                .with_extra("source_of_truth", "kd_tui_result_artifact"),
+            ) {
+                eprintln!(
+                    "khazad-doom: TUI worker {} is running but its cockpit warning could not be persisted: {err:#}",
+                    opened.agent_name
+                );
+            }
+        }
         if let Some(sink) = &events {
             sink(RunnerEvent::started(None));
         }
-        let result = wait_for_pi_tui_worker_result(&artifacts, cancel, events, opened.pane_id);
+        let result =
+            wait_for_pi_tui_worker_result(&artifacts, cancel, events, opened.pane_id.clone());
+        if result.is_ok()
+            && let Err(err) = self.record_cockpit_resource_terminal(
+                run,
+                context,
+                "cockpit_worker_result_consumed",
+                "validated_tui_result_artifact",
+            )
+        {
+            eprintln!(
+                "khazad-doom: TUI worker {} published a result but its cockpit lifecycle evidence could not be persisted: {err:#}",
+                opened.agent_name
+            );
+        }
+        if !ready_persisted {
+            ready_persisted = self
+                .state
+                .record_workflow_event(&run.id, &ready_payload)
+                .is_ok();
+            if !ready_persisted {
+                eprintln!(
+                    "khazad-doom: TUI worker {} completed observation but its cockpit ready event could not be persisted; result artifacts remain authoritative",
+                    opened.agent_name
+                );
+            }
+        }
         result.map_err(CockpitWorkerJobError::Worker)
+    }
+
+    fn record_cockpit_resource_terminal(
+        &self,
+        run: &Run,
+        context: &WorkerAttemptContext,
+        kind: &str,
+        source_of_truth: &str,
+    ) -> Result<()> {
+        self.state.record_workflow_event(
+            &run.id,
+            &workflow_events::RunIncidentPayload::warning(
+                kind,
+                "cockpit worker resource reached an authoritative terminal observation",
+            )
+            .with_retryable(false)
+            .with_operator_action_required(false)
+            .with_extra("slice_id", &context.slice_id)
+            .with_extra("attempt", context.attempt)
+            .with_extra("launch_id", context.launch_id)
+            .with_extra("launch_stem", &context.launch_stem)
+            .with_extra("launch_identity", context.cockpit_launch_identity())
+            .with_extra("source_of_truth", source_of_truth),
+        )
+    }
+
+    fn record_cockpit_start_unknown(
+        &self,
+        run: &Run,
+        context: &WorkerAttemptContext,
+        mode: CockpitMode,
+        message: &str,
+        source_of_truth: &str,
+    ) -> Result<()> {
+        self.state.record_workflow_event(
+            &run.id,
+            &workflow_events::RunIncidentPayload::error("cockpit_worker_start_unknown", message)
+                .with_retryable(false)
+                .with_operator_action_required(true)
+                .with_extra("launch_outcome", "StartUnknown")
+                .with_extra("adapter", "herdr")
+                .with_extra("mode", mode.as_str())
+                .with_extra("slice_id", &context.slice_id)
+                .with_extra("attempt", context.attempt)
+                .with_extra("launch_id", context.launch_id)
+                .with_extra("launch_stem", &context.launch_stem)
+                .with_extra("launch_identity", context.cockpit_launch_identity())
+                .with_extra("fallback_refused", true)
+                .with_extra("source_of_truth", source_of_truth),
+        )
     }
 
     fn record_cockpit_worker_fallback(
@@ -1885,6 +2875,7 @@ impl Manager {
                 .with_extra("launch_id", context.launch_id)
                 .with_extra("launch_stem", &context.launch_stem)
                 .with_extra("launch_identity", context.cockpit_launch_identity())
+                .with_extra("launch_outcome", "NotStarted")
                 .with_extra("fallback", "direct")
                 .with_extra("layout", "cockpit_layout_v2_observability_only")
                 .with_extra("source_of_truth", "kd_artifact_files"),
@@ -3537,16 +4528,47 @@ impl Manager {
         let store = artifact::Store::new(&run.repo_path);
         let config = store.read_config()?;
         let repair_policy = RepairPolicy::parse(&config.integration_repair)?;
-        let economics = RunEconomicsRecorder::new(
+        let economics_path = store.output_path(&run.id, "economics.json");
+        let previous_economics = if let Some(snapshot) = self.state.load_run_economics(&run.id)? {
+            Some(snapshot)
+        } else if economics_path.exists() {
+            match artifact::read_json(&economics_path) {
+                Ok(snapshot) => Some(snapshot),
+                Err(err) => {
+                    self.state.record_workflow_event(
+                        &run.id,
+                        &workflow_events::RunIncidentPayload::warning(
+                            "economics_snapshot_unreadable",
+                            format!(
+                                "could not migrate cumulative economics from {}: {err:#}",
+                                economics_path.display()
+                            ),
+                        ),
+                    )?;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut economics = RunEconomicsRecorder::new(
             repair_policy.as_str(),
             config.gate_fail_fast,
             MAX_WORKER_ATTEMPTS,
+            DEFAULT_WORKER_ENVELOPE_RETRY_ATTEMPTS,
+            DEFAULT_SLICE_REPAIR_ATTEMPTS,
             DEFAULT_REPAIR_ATTEMPTS,
-        )
-        .with_snapshot_path_and_interval(
-            store.output_path(&run.id, "economics.json"),
-            Duration::from_millis(config.runtime.economics_checkpoint_millis),
+            MAX_VERIFICATION_RESUME_ATTEMPTS,
         );
+        if let Some(snapshot) = previous_economics {
+            economics = economics.with_previous_snapshot(snapshot);
+        }
+        let economics = economics
+            .with_durable_store(self.state.clone(), run.id.clone())?
+            .with_snapshot_path_and_interval(
+                economics_path,
+                Duration::from_millis(config.runtime.economics_checkpoint_millis),
+            );
         let _economics_status = EconomicsStatusSnapshotGuard::new(
             self.state.clone(),
             run.id.clone(),
@@ -4862,6 +5884,559 @@ impl Manager {
         Ok(())
     }
 
+    fn mark_recovered_cockpit_result_consumed(
+        &self,
+        run: &Run,
+        intent: &workflow_events::CockpitWorkerStartIntentPayload,
+    ) -> Result<()> {
+        self.state.record_workflow_event(
+            &run.id,
+            &workflow_events::RunIncidentPayload::warning(
+                "cockpit_worker_result_consumed",
+                format!(
+                    "recovered authoritative worker result {} without launching another Pi process",
+                    intent.result_path
+                ),
+            )
+            .with_retryable(false)
+            .with_operator_action_required(false)
+            .with_extra("slice_id", &intent.slice_id)
+            .with_extra("attempt", intent.attempt)
+            .with_extra("launch_id", intent.launch_id)
+            .with_extra("launch_stem", &intent.launch_stem)
+            .with_extra("launch_identity", intent.launch_identity)
+            .with_extra("resource_kind", &intent.resource_kind)
+            .with_extra("resource_identity", &intent.resource_identity)
+            .with_extra("result_path", &intent.result_path)
+            .with_extra("implementation_budget_consumed", false)
+            .with_extra("agent_call_started", false)
+            .with_extra("source_of_truth", &intent.source_of_truth),
+        )
+    }
+
+    fn process_recovered_cockpit_worker_result(
+        &self,
+        slice: &Slice,
+        ctx: &WorkerExecutionContext,
+        intent: &workflow_events::CockpitWorkerStartIntentPayload,
+        recovered: RecoveredCockpitWorkerAttempt,
+    ) -> Result<Option<SliceWorkerOutcome>> {
+        let run = &ctx.run;
+        let usage = recovered.usage;
+        let recovered = recovered.attempt;
+        let attempt = recovered.result.attempt;
+        let mut worker_result = recovered.result;
+        let recovered_kind = self
+            .state
+            .list_worker_attempt_ledger(&run.id, &slice.id)?
+            .into_iter()
+            .find(|ledger| ledger.launch_id == recovered.launch_id)
+            .map(|ledger| ledger.kind)
+            .context("recovered worker result lost its durable launch identity")?;
+        let (call_phase, job_kind) = match recovered_kind.as_str() {
+            "slice-worker" => ("slice_worker", "slice-worker"),
+            "slice-envelope-retry" => ("slice_worker_envelope_retry", "slice-envelope-retry"),
+            "slice-repair" => ("slice_repair", "slice-repair"),
+            other => bail!("unsupported recovered slice worker kind {other:?}"),
+        };
+        let runner_metadata = ctx.runner.metadata();
+        ctx.economics.record_recovered_worker_call_once(agent_call(
+            call_phase,
+            &slice.id,
+            attempt,
+            job_kind,
+            ctx.runner.name(),
+            &runner_metadata,
+            "succeeded",
+            Duration::ZERO,
+            Duration::ZERO,
+            Some(&usage),
+            "",
+        ))?;
+        artifact::write_json(&recovered.output_path, &worker_result)?;
+        self.create_worker_candidate_followup_slice_proposals(
+            run,
+            slice,
+            attempt,
+            recovered.launch_id,
+            &recovered.output_path,
+            &mut worker_result,
+        )?;
+        self.create_worker_finding_replan_proposals(
+            run,
+            slice,
+            attempt,
+            recovered.launch_id,
+            &recovered.output_path,
+            &mut worker_result,
+        )?;
+        // Proposal IDs are deterministic per immutable launch and effect index;
+        // persist their bindings into the canonical result before continuing.
+        artifact::write_json(&recovered.output_path, &worker_result)?;
+        if worker_result.status == "blocked" {
+            let summary = worker_result.summary.clone();
+            self.record_worker_attempt_failure(WorkerAttemptFailureRecord {
+                run,
+                slice,
+                attempt,
+                envelope_retry: 0,
+                phase: "worker_result",
+                failure_kind: "worker_reported_blocked",
+                summary: &summary,
+                evidence_path: &recovered.output_path,
+                retry_disposition: "operator_intervention_required",
+                repair_disposition: "none",
+                primary_failure: Some(&summary),
+                secondary_failures: &[],
+            })?;
+            self.mark_recovered_cockpit_result_consumed(run, intent)?;
+            self.state
+                .update_slice_status(&run.id, &slice.id, SliceStatus::Blocked, &summary)?;
+            self.state
+                .finish_recovered_worker_attempt(recovered.launch_id, "failed", &summary)?;
+            return Err(BlockedError::new(format!("worker reported blocked: {summary}")).into());
+        }
+        self.run_worktree_setup(
+            run,
+            &slice.id,
+            attempt,
+            Some(&recovered.launch_stem),
+            &recovered.worktree,
+            &ctx.config,
+            ctx.economics.clone(),
+            ctx.verification_cache.clone(),
+            &ctx.cancel,
+        )?;
+        let check = self.lightweight_check(
+            LightweightCheckContext {
+                run_id: &run.id,
+                slice,
+                worker_worktree: &recovered.worktree,
+                base_sha: &ctx.slice_base_sha,
+                attempt,
+                config: &ctx.config,
+                economics: ctx.economics.clone(),
+                verification_cache: ctx.verification_cache.clone(),
+                output_dir: artifact::Store::new(&run.repo_path)
+                    .output_path(&run.id, "command-output"),
+            },
+            &ctx.cancel,
+        )?;
+        let check_path = artifact::Store::new(&run.repo_path)
+            .output_path(&run.id, &format!("{}.check.json", recovered.launch_stem));
+        artifact::write_json(&check_path, &check)?;
+
+        if check.status == "passed" && worker_result.status == "complete" {
+            if worker_result.commit_sha.is_empty() {
+                worker_result.commit_sha = check.worker_head.clone();
+            }
+            self.state.upsert_slice_run(&SliceRun {
+                run_id: run.id.clone(),
+                slice_id: slice.id.clone(),
+                status: SliceStatus::ReadyToMerge,
+                branch: recovered.branch.clone(),
+                commit_sha: worker_result.commit_sha.clone(),
+                attempts: attempt,
+                last_error: String::new(),
+            })?;
+            self.state
+                .finish_recovered_worker_attempt(recovered.launch_id, "succeeded", "")?;
+            self.mark_recovered_cockpit_result_consumed(run, intent)?;
+            self.mark_progress(
+                &run.id,
+                "ready_to_merge",
+                &slice.id,
+                attempt,
+                "",
+                "recovered worker result passed checks and is ready to merge",
+            );
+            return Ok(Some(SliceWorkerOutcome {
+                slice: slice.clone(),
+                result: worker_result,
+                checks: vec![check],
+                branch: recovered.branch,
+                attempts: attempt,
+                launch_id: recovered.launch_id,
+            }));
+        }
+
+        let failure = if worker_result.status == "failed" && !worker_result.summary.is_empty() {
+            worker_result.summary.clone()
+        } else {
+            check.summary.clone()
+        };
+        let primary_failure = Some(failure.clone());
+        self.record_worker_attempt_failure(WorkerAttemptFailureRecord {
+            run,
+            slice,
+            attempt,
+            envelope_retry: 0,
+            phase: "recovered_worker_verify",
+            failure_kind: worker_attempt_failure_kind(&check, &worker_result),
+            summary: &failure,
+            evidence_path: &check_path,
+            retry_disposition: worker_attempt_retry_disposition(attempt, &check),
+            repair_disposition: worker_attempt_repair_disposition(attempt, &check),
+            primary_failure: primary_failure.as_deref(),
+            secondary_failures: &[],
+        })?;
+        self.mark_recovered_cockpit_result_consumed(run, intent)?;
+        if check.verification_cancelled && check.failure_kind != "verification_restoration_failed" {
+            return Err(CancelledError::new("run cancelled").into());
+        }
+        if check_failure_needs_operator(&check) {
+            self.state
+                .finish_recovered_worker_attempt(recovered.launch_id, "failed", &failure)?;
+            self.state.upsert_slice_run(&SliceRun {
+                run_id: run.id.clone(),
+                slice_id: slice.id.clone(),
+                status: SliceStatus::Blocked,
+                branch: recovered.branch,
+                commit_sha: check.worker_head,
+                attempts: attempt,
+                last_error: failure.clone(),
+            })?;
+            return Err(BlockedError::new(failure).into());
+        }
+        if attempt >= MAX_WORKER_ATTEMPTS {
+            self.state
+                .finish_recovered_worker_attempt(recovered.launch_id, "failed", &failure)?;
+            self.state
+                .update_slice_status(&run.id, &slice.id, SliceStatus::Failed, &failure)?;
+            bail!(failure);
+        }
+        self.state
+            .finish_recovered_worker_attempt(recovered.launch_id, "failed", &failure)?;
+        self.state.upsert_slice_run(&SliceRun {
+            run_id: run.id.clone(),
+            slice_id: slice.id.clone(),
+            status: SliceStatus::RepairNeeded,
+            branch: recovered.branch,
+            commit_sha: check.worker_head,
+            attempts: attempt,
+            last_error: failure,
+        })?;
+        Ok(None)
+    }
+
+    fn try_resume_retained_candidate_verification(
+        &self,
+        slice: &Slice,
+        ctx: &WorkerExecutionContext,
+        consumed_retry_budget: usize,
+    ) -> Result<Option<SliceWorkerOutcome>> {
+        let run = &ctx.run;
+        let store = artifact::Store::new(&run.repo_path);
+        let Some(slice_run) = self
+            .state
+            .get_slice_runs(&run.id)?
+            .into_iter()
+            .find(|candidate| {
+                candidate.slice_id == slice.id
+                    && matches!(
+                        candidate.status,
+                        SliceStatus::Blocked | SliceStatus::Pending
+                    )
+                    && !candidate.branch.is_empty()
+                    && !candidate.commit_sha.is_empty()
+                    && candidate.attempts == consumed_retry_budget
+            })
+        else {
+            return Ok(None);
+        };
+        let Some((ledger, previous_check, mut worker_result)) = self
+            .state
+            .list_worker_attempt_ledger(&run.id, &slice.id)?
+            .into_iter()
+            .rev()
+            .find_map(|ledger| {
+                if ledger.branch != slice_run.branch || ledger.kind != "slice-worker" {
+                    return None;
+                }
+                let check_path =
+                    store.output_path(&run.id, &format!("{}.check.json", ledger.output_stem));
+                let result_path =
+                    store.output_path(&run.id, &format!("{}.json", ledger.output_stem));
+                let check: CheckResult = artifact::read_json(&check_path).ok()?;
+                let result: WorkerResult = artifact::read_json(&result_path).ok()?;
+                (check_failure_needs_operator(&check)
+                    && result.status == "complete"
+                    && check.worker_head == slice_run.commit_sha)
+                    .then_some((ledger, check, result))
+            })
+        else {
+            return Ok(None);
+        };
+        let candidate_head = gitutil::ref_sha(&run.repo_path, &slice_run.branch)?;
+        if candidate_head != slice_run.commit_sha {
+            return Err(BlockedError::new(format!(
+                "retained candidate {} moved from {} to {}; verification-only resume refused",
+                slice_run.branch, slice_run.commit_sha, candidate_head
+            ))
+            .into());
+        }
+        let Some(resume_ordinal) = self.state.claim_verification_resume_attempt(
+            &run.id,
+            &slice.id,
+            MAX_VERIFICATION_RESUME_ATTEMPTS,
+        )?
+        else {
+            let used = self
+                .state
+                .verification_resume_attempts_for_slice(&run.id, &slice.id)?;
+            ctx.economics.set_verification_resume_attempts(
+                self.state.verification_resume_attempts_total(&run.id)?,
+            )?;
+            return Err(BlockedError::new(format!(
+                "verification-only resume budget exhausted for slice {} ({used}/{MAX_VERIFICATION_RESUME_ATTEMPTS}); implementation retry budget remains unchanged at {consumed_retry_budget}/{MAX_WORKER_ATTEMPTS}",
+                slice.id
+            ))
+            .into());
+        };
+        ctx.economics.set_verification_resume_attempts(
+            self.state.verification_resume_attempts_total(&run.id)?,
+        )?;
+        let resume_worktree = ctx
+            .root_worktree
+            .join(&slice.id)
+            .join(format!("verification-resume-{resume_ordinal}"));
+        {
+            let _git_lock = WORKTREE_ADD_LOCK
+                .lock()
+                .expect("worktree add mutex poisoned");
+            // A daemon crash may leave an earlier verification-only worktree
+            // registered or present. Resume owns no candidate state in these
+            // disposable worktrees, so reconcile every bounded ordinal before
+            // allocating the next one.
+            for stale_ordinal in 1..=MAX_VERIFICATION_RESUME_ATTEMPTS {
+                let stale_worktree = ctx
+                    .root_worktree
+                    .join(&slice.id)
+                    .join(format!("verification-resume-{stale_ordinal}"));
+                if stale_worktree.exists() {
+                    let _ = gitutil::worktree_remove(&run.repo_path, &stale_worktree);
+                    if stale_worktree.exists() {
+                        std::fs::remove_dir_all(&stale_worktree).with_context(|| {
+                            format!(
+                                "remove stale verification-resume worktree {}",
+                                stale_worktree.display()
+                            )
+                        })?;
+                    }
+                }
+            }
+            gitutil::worktree_prune(&run.repo_path)?;
+            gitutil::worktree_add_existing(&run.repo_path, &resume_worktree, &slice_run.branch)
+                .context("create retained-candidate verification worktree")?;
+        }
+        let mut started = workflow_events::RunIncidentPayload::warning(
+            "verification_resume_started",
+            format!(
+                "rechecking retained candidate {} without a worker call",
+                slice_run.branch
+            ),
+        )
+        .with_retryable(true)
+        .with_operator_action_required(false)
+        .with_extra("slice_id", &slice.id)
+        .with_extra("candidate_branch", &slice_run.branch)
+        .with_extra("candidate_commit", &slice_run.commit_sha)
+        .with_extra("source_launch_id", ledger.launch_id)
+        .with_extra("verification_resume_ordinal", resume_ordinal)
+        .with_extra(
+            "verification_resume_max_attempts",
+            MAX_VERIFICATION_RESUME_ATTEMPTS,
+        )
+        .with_extra("implementation_attempts_consumed", consumed_retry_budget)
+        .with_extra("implementation_budget_consumed", false)
+        .with_extra("agent_call_started", false);
+        started.resolution_owner = "daemon".to_string();
+        self.state.record_workflow_event(&run.id, &started)?;
+        self.mark_progress(
+            &run.id,
+            "verification_resume",
+            &slice.id,
+            consumed_retry_budget,
+            "",
+            "rechecking retained candidate without a worker call",
+        );
+        let check_path = store.output_path(
+            &run.id,
+            &format!(
+                "{}.verification-resume-{resume_ordinal}.check.json",
+                ledger.output_stem
+            ),
+        );
+        let verification_result = (|| -> Result<CheckResult> {
+            self.run_worktree_setup(
+                run,
+                &slice.id,
+                consumed_retry_budget,
+                Some(&format!("verification-resume-{resume_ordinal}")),
+                &resume_worktree,
+                &ctx.config,
+                ctx.economics.clone(),
+                ctx.verification_cache.clone(),
+                &ctx.cancel,
+            )?;
+            let check = self.lightweight_check(
+                LightweightCheckContext {
+                    run_id: &run.id,
+                    slice,
+                    worker_worktree: &resume_worktree,
+                    base_sha: &ctx.slice_base_sha,
+                    attempt: consumed_retry_budget,
+                    config: &ctx.config,
+                    economics: ctx.economics.clone(),
+                    verification_cache: ctx.verification_cache.clone(),
+                    output_dir: store.output_path(&run.id, "command-output"),
+                },
+                &ctx.cancel,
+            )?;
+            artifact::write_json(&check_path, &check)?;
+            Ok(check)
+        })();
+
+        // Verification-only worktrees are disposable execution resources. The
+        // retained branch/commit is the candidate authority, so cleanup runs on
+        // pass, repeated block, cancellation, and setup/check failure alike.
+        let cleanup_result = {
+            let _git_lock = WORKTREE_ADD_LOCK
+                .lock()
+                .expect("worktree add mutex poisoned");
+            let remove_result = if resume_worktree.exists() {
+                gitutil::worktree_remove(&run.repo_path, &resume_worktree)
+            } else {
+                Ok(())
+            };
+            remove_result.and_then(|()| gitutil::worktree_prune(&run.repo_path))
+        };
+        let check = match (verification_result, cleanup_result) {
+            (Ok(check), Ok(())) => check,
+            (Err(primary), Ok(())) => return Err(primary),
+            (Err(primary), Err(cleanup)) => {
+                let _ = self.state.record_workflow_event(
+                    &run.id,
+                    &workflow_events::RunIncidentPayload::warning(
+                        "verification_resume_cleanup_failed",
+                        cleanup.to_string(),
+                    )
+                    .with_operator_action_required(true)
+                    .with_retryable(true)
+                    .with_extra("slice_id", &slice.id)
+                    .with_extra("verification_resume_ordinal", resume_ordinal)
+                    .with_extra("primary_error", primary.to_string())
+                    .with_extra("implementation_budget_consumed", false)
+                    .with_extra("agent_call_started", false),
+                );
+                return Err(primary);
+            }
+            (Ok(_), Err(cleanup)) => {
+                let message = format!(
+                    "verification-only worktree cleanup failed for retained candidate {}: {cleanup:#}",
+                    slice_run.branch
+                );
+                self.state.upsert_slice_run(&SliceRun {
+                    run_id: run.id.clone(),
+                    slice_id: slice.id.clone(),
+                    status: SliceStatus::Blocked,
+                    branch: slice_run.branch.clone(),
+                    commit_sha: slice_run.commit_sha.clone(),
+                    attempts: consumed_retry_budget,
+                    last_error: message.clone(),
+                })?;
+                self.state.record_workflow_event(
+                    &run.id,
+                    &workflow_events::RunIncidentPayload::error(
+                        "verification_resume_cleanup_failed",
+                        &message,
+                    )
+                    .with_operator_action_required(true)
+                    .with_retryable(true)
+                    .with_extra("slice_id", &slice.id)
+                    .with_extra("verification_resume_ordinal", resume_ordinal)
+                    .with_extra("implementation_budget_consumed", false)
+                    .with_extra("agent_call_started", false),
+                )?;
+                return Err(BlockedError::new(message).into());
+            }
+        };
+
+        if check.verification_cancelled && check.failure_kind != "verification_restoration_failed" {
+            return Err(CancelledError::new("run cancelled").into());
+        }
+        if check.status == "passed" {
+            worker_result.commit_sha = check.worker_head.clone();
+            self.state.upsert_slice_run(&SliceRun {
+                run_id: run.id.clone(),
+                slice_id: slice.id.clone(),
+                status: SliceStatus::ReadyToMerge,
+                branch: slice_run.branch.clone(),
+                commit_sha: check.worker_head.clone(),
+                attempts: consumed_retry_budget,
+                last_error: String::new(),
+            })?;
+            self.state.record_workflow_event(
+                &run.id,
+                &workflow_events::RunIncidentPayload::warning(
+                    "verification_resume_passed",
+                    "retained candidate passed verification without a worker call",
+                )
+                .with_operator_action_required(false)
+                .with_retryable(false)
+                .with_extra("slice_id", &slice.id)
+                .with_extra("candidate_branch", &slice_run.branch)
+                .with_extra("candidate_commit", &check.worker_head)
+                .with_extra("source_launch_id", ledger.launch_id)
+                .with_extra("verification_resume_ordinal", resume_ordinal)
+                .with_extra("implementation_budget_consumed", false)
+                .with_extra("agent_call_started", false)
+                .with_extra("artifact", check_path.to_string_lossy()),
+            )?;
+            return Ok(Some(SliceWorkerOutcome {
+                slice: slice.clone(),
+                result: worker_result,
+                checks: vec![previous_check, check],
+                branch: slice_run.branch,
+                attempts: consumed_retry_budget,
+                launch_id: ledger.launch_id,
+            }));
+        }
+        if check_failure_needs_operator(&check) {
+            let message = format!(
+                "retained candidate verification remains blocked: {}",
+                check.summary
+            );
+            self.state.upsert_slice_run(&SliceRun {
+                run_id: run.id.clone(),
+                slice_id: slice.id.clone(),
+                status: SliceStatus::Blocked,
+                branch: slice_run.branch,
+                commit_sha: check.worker_head,
+                attempts: consumed_retry_budget,
+                last_error: message.clone(),
+            })?;
+            return Err(BlockedError::new(message).into());
+        }
+
+        self.state.record_workflow_event(
+            &run.id,
+            &workflow_events::RunIncidentPayload::warning(
+                "verification_resume_requires_implementation_retry",
+                &check.summary,
+            )
+            .with_retryable(true)
+            .with_operator_action_required(false)
+            .with_failure_kind(&check.failure_kind)
+            .with_extra("slice_id", &slice.id)
+            .with_extra("verification_resume_ordinal", resume_ordinal)
+            .with_extra("implementation_budget_consumed", false)
+            .with_extra("agent_call_started", false)
+            .with_extra("artifact", check_path.to_string_lossy()),
+        )?;
+        Ok(None)
+    }
+
     fn run_slice_worker(
         &self,
         slice: &Slice,
@@ -4878,13 +6453,100 @@ impl Manager {
         let mut last_failure = String::new();
         let mut primary_failure: Option<String> = None;
         let mut secondary_failures: Vec<String> = Vec::new();
-        let consumed_retry_budget = self
+        let mut consumed_retry_budget = self
             .state
-            .get_slice_runs(&run.id)?
+            .list_worker_attempt_ledger(&run.id, &slice.id)?
             .into_iter()
-            .find(|slice_run| slice_run.slice_id == slice.id)
-            .map(|slice_run| slice_run.attempts)
+            .filter(|launch| launch.launched_at.is_some())
+            .map(|launch| launch.worker_retry_ordinal)
+            .max()
             .unwrap_or_default();
+        if let Some(outcome) =
+            self.try_resume_retained_candidate_verification(slice, ctx, consumed_retry_budget)?
+        {
+            return Ok(outcome);
+        }
+        if let Some(intent) = self.recoverable_cockpit_worker_result_start(&run.id, &slice.id)?
+            && let Some(recovered) = self.recover_cockpit_worker_result(run, slice, &intent)?
+        {
+            if let Some(outcome) =
+                self.process_recovered_cockpit_worker_result(slice, ctx, &intent, recovered)?
+            {
+                return Ok(outcome);
+            }
+            consumed_retry_budget = consumed_retry_budget.max(intent.attempt);
+        }
+        if let Some(intent) = self.unresolved_cockpit_worker_start(&run.id, &slice.id)? {
+            if let Some(recovered) = self.recover_cockpit_worker_result(run, slice, &intent)? {
+                if let Some(outcome) =
+                    self.process_recovered_cockpit_worker_result(slice, ctx, &intent, recovered)?
+                {
+                    return Ok(outcome);
+                }
+                consumed_retry_budget = consumed_retry_budget.max(intent.attempt);
+            } else {
+                let reconciliation_failure = match self
+                    .try_reconcile_cockpit_worker_start(run, &intent)
+                {
+                    Ok(true) => None,
+                    Ok(false) => {
+                        // Result publication may win while TUI stop/absence is
+                        // being reconciled. Adopt it before considering a block.
+                        if let Some(recovered) =
+                            self.recover_cockpit_worker_result(run, slice, &intent)?
+                        {
+                            if let Some(outcome) = self.process_recovered_cockpit_worker_result(
+                                slice, ctx, &intent, recovered,
+                            )? {
+                                return Ok(outcome);
+                            }
+                            consumed_retry_budget = consumed_retry_budget.max(intent.attempt);
+                            None
+                        } else {
+                            Some(
+                                    "the recorded resource is still running or cannot yet be proven absent"
+                                        .to_string(),
+                                )
+                        }
+                    }
+                    Err(err) => Some(format!("Herdr reconciliation failed: {err:#}")),
+                };
+                if let Some(reconciliation_failure) = reconciliation_failure {
+                    let message = format!(
+                        "cockpit worker launch {} has durable intent but no authoritative terminal lifecycle outcome; refusing another launch identity until the Herdr resource is reconciled: {reconciliation_failure}",
+                        intent.launch_identity
+                    );
+                    let already_recorded =
+                        self.state.get_events(&run.id, 10_000)?.iter().any(|event| {
+                            event.typ == workflow_events::RUN_INCIDENT
+                                && event.payload["kind"] == "cockpit_worker_reconciliation_required"
+                                && event.payload["launch_identity"].as_u64()
+                                    == Some(intent.launch_identity as u64)
+                        });
+                    if !already_recorded {
+                        self.state.record_workflow_event(
+                            &run.id,
+                            &workflow_events::RunIncidentPayload::error(
+                                "cockpit_worker_reconciliation_required",
+                                &message,
+                            )
+                            .with_retryable(false)
+                            .with_operator_action_required(true)
+                            .with_extra("slice_id", &slice.id)
+                            .with_extra("launch_id", intent.launch_id)
+                            .with_extra("launch_stem", &intent.launch_stem)
+                            .with_extra("launch_identity", intent.launch_identity)
+                            .with_extra("resource_kind", &intent.resource_kind)
+                            .with_extra("resource_identity", &intent.resource_identity)
+                            .with_extra("result_path", &intent.result_path)
+                            .with_extra("source_of_truth", &intent.source_of_truth)
+                            .with_extra("fallback_refused", true),
+                        )?;
+                    }
+                    return Err(BlockedError::new(message).into());
+                }
+            }
+        }
         if consumed_retry_budget >= MAX_WORKER_ATTEMPTS {
             bail!(
                 "worker retry budget exhausted for slice {} ({consumed_retry_budget}/{MAX_WORKER_ATTEMPTS})",
@@ -4897,27 +6559,46 @@ impl Manager {
             // any worktree, handoff, artifact, or worker side effect.
             // A durable allocation can exist without a successfully-created Git
             // branch. Only a resolvable retained branch may seed a retry.
-            let prior_branch = self
-                .state
-                .list_worker_attempt_ledger(&run.id, &slice.id)?
-                .into_iter()
-                .rev()
-                .find_map(|row| {
-                    (!row.branch.is_empty()
-                        && gitutil::run(&run.repo_path, &["rev-parse", "--verify", &row.branch])
-                            .is_ok())
-                    .then_some(row.branch)
-                });
-            let ledger = self.state.allocate_worker_attempt(
-                &run.id,
-                &slice.id,
-                ctx.execution_epoch,
-                attempt,
-                0,
-                0,
-                "slice-worker",
-                &ctx.root_worktree,
-            )?;
+            let prior_ledgers = self.state.list_worker_attempt_ledger(&run.id, &slice.id)?;
+            let reusable_unlaunched = prior_ledgers.iter().rev().find(|row| {
+                row.kind == "slice-worker"
+                    && row.worker_retry_ordinal == attempt
+                    && matches!(row.state.as_str(), "allocated" | "interrupted" | "failed")
+                    && row.launched_at.is_none()
+                    && row.result_contract_source.is_empty()
+            });
+            let retain_preflight_worktree = reusable_unlaunched.is_some_and(|row| {
+                row.failure_cause
+                    .starts_with("verification environment preflight blocked:")
+            });
+            let prior_branch = prior_ledgers.iter().rev().find_map(|row| {
+                (reusable_unlaunched.is_none_or(|reusable| reusable.launch_id != row.launch_id)
+                    && !row.branch.is_empty()
+                    && gitutil::run(&run.repo_path, &["rev-parse", "--verify", &row.branch])
+                        .is_ok())
+                .then_some(row.branch.clone())
+            });
+            let (ledger, reused_unlaunched_launch) = if let Some(reusable) = reusable_unlaunched {
+                (
+                    self.state
+                        .reopen_unlaunched_worker_attempt(reusable.launch_id)?,
+                    true,
+                )
+            } else {
+                (
+                    self.state.allocate_worker_attempt(
+                        &run.id,
+                        &slice.id,
+                        ctx.execution_epoch,
+                        attempt,
+                        0,
+                        0,
+                        "slice-worker",
+                        &ctx.root_worktree,
+                    )?,
+                    false,
+                )
+            };
             let _terminal_guard = WorkerAttemptTerminalGuard::new(&self.state, ledger.launch_id);
             let worker_token = new_worker_token();
             if let Err(err) =
@@ -4929,33 +6610,132 @@ impl Manager {
                         .finish_worker_attempt(ledger.launch_id, "failed", &err.to_string());
                 return Err(err);
             }
+            let worker_worktree = PathBuf::from(&ledger.worktree);
+            let worker_branch = ledger.branch.clone();
+            let worker_base = prior_branch.unwrap_or_else(|| ctx.slice_base_sha.clone());
+            let retained_preflight_worktree =
+                reused_unlaunched_launch && retain_preflight_worktree && worker_worktree.exists();
+            if !retained_preflight_worktree {
+                let _git_lock = WORKTREE_ADD_LOCK
+                    .lock()
+                    .expect("worktree add mutex poisoned");
+                let create = if reused_unlaunched_launch {
+                    (|| -> Result<()> {
+                        if worker_worktree.exists() {
+                            gitutil::worktree_remove(&run.repo_path, &worker_worktree)?;
+                        }
+                        gitutil::worktree_prune(&run.repo_path)?;
+                        gitutil::run(
+                            &run.repo_path,
+                            &["branch", "-f", &worker_branch, &worker_base],
+                        )?;
+                        gitutil::worktree_add_existing(
+                            &run.repo_path,
+                            &worker_worktree,
+                            &worker_branch,
+                        )
+                    })()
+                } else {
+                    gitutil::worktree_add(
+                        &run.repo_path,
+                        &worker_worktree,
+                        &worker_branch,
+                        &worker_base,
+                    )
+                };
+                if let Err(err) = create {
+                    let message = if reused_unlaunched_launch {
+                        format!(
+                            "unlaunched worker identity {} cannot restore branch {}: {err:#}",
+                            ledger.launch_id, worker_branch
+                        )
+                    } else {
+                        err.to_string()
+                    };
+                    let _ = self
+                        .state
+                        .finish_worker_attempt(ledger.launch_id, "failed", &message);
+                    return Err(err).context("create worker worktree");
+                }
+            }
+            if !retained_preflight_worktree
+                && let Err(err) = self.run_worktree_setup(
+                    run,
+                    &slice.id,
+                    attempt,
+                    Some(&ledger.output_stem),
+                    &worker_worktree,
+                    config,
+                    economics.clone(),
+                    verification_cache.clone(),
+                    cancel,
+                )
+            {
+                let _ =
+                    self.state
+                        .finish_worker_attempt(ledger.launch_id, "failed", &err.to_string());
+                return Err(err);
+            }
+            let output_path = store.output_path(&run.id, &format!("{}.json", ledger.output_stem));
+            if let Some(preflight) = WorkflowGate::with_economics(
+                self.progress_reporter(&run.id),
+                economics.clone(),
+                verification_cache.clone(),
+            )
+            .runtime_output(
+                config.runtime.clone(),
+                store.output_path(&run.id, "command-output"),
+                config.worker_termination_grace_seconds,
+            )
+            .preflight_slice_environment(slice, &worker_worktree, config)?
+            {
+                let preflight_path = store.output_path(
+                    &run.id,
+                    &format!("{}.verification-preflight.json", ledger.output_stem),
+                );
+                artifact::write_json(&preflight_path, &preflight)?;
+                let mut incident = workflow_events::RunIncidentPayload::error(
+                    "verification_environment_preflight_blocked",
+                    &preflight.output,
+                )
+                .with_failure_kind(&preflight.failure_kind)
+                .with_retryable(true)
+                .with_operator_action_required(true)
+                .with_extra("slice_id", &slice.id)
+                .with_extra("attempt", attempt)
+                .with_extra("launch_id", ledger.launch_id)
+                .with_extra("launch_stem", &ledger.output_stem)
+                .with_extra("command", &preflight.command)
+                .with_extra("artifact", preflight_path.to_string_lossy())
+                .with_extra("implementation_budget_consumed", false)
+                .with_extra("agent_call_started", false);
+                incident.resolution_owner = "operator".to_string();
+                self.state.record_workflow_event(&run.id, &incident)?;
+                self.state.upsert_slice_run(&SliceRun {
+                    run_id: run.id.clone(),
+                    slice_id: slice.id.clone(),
+                    status: SliceStatus::Blocked,
+                    branch: worker_branch.clone(),
+                    commit_sha: gitutil::head_sha(&worker_worktree).unwrap_or_default(),
+                    attempts: consumed_retry_budget,
+                    last_error: preflight.output.clone(),
+                })?;
+                self.state.finish_worker_attempt(
+                    ledger.launch_id,
+                    "failed",
+                    &format!(
+                        "verification environment preflight blocked: {}",
+                        preflight.output
+                    ),
+                )?;
+                return Err(BlockedError::new(preflight.output).into());
+            }
+            self.state
+                .activate_slice_attempt(&run.id, &slice.id, attempt)?;
             self.state.record_workflow_event(
                 &run.id,
                 &workflow_events::SliceStartedPayload::new(&slice.id),
             )?;
-            let worker_worktree = PathBuf::from(&ledger.worktree);
-            let worker_branch = ledger.branch.clone();
-            let worker_base = prior_branch.unwrap_or_else(|| ctx.slice_base_sha.clone());
-            {
-                let _git_lock = WORKTREE_ADD_LOCK
-                    .lock()
-                    .expect("worktree add mutex poisoned");
-                if let Err(err) = gitutil::worktree_add(
-                    &run.repo_path,
-                    &worker_worktree,
-                    &worker_branch,
-                    &worker_base,
-                ) {
-                    let _ = self.state.finish_worker_attempt(
-                        ledger.launch_id,
-                        "failed",
-                        &err.to_string(),
-                    );
-                    return Err(err).context("create worker worktree");
-                }
-            }
-            self.state
-                .activate_slice_attempt(&run.id, &slice.id, attempt)?;
             self.mark_progress(
                 &run.id,
                 "worker_started",
@@ -4964,23 +6744,6 @@ impl Manager {
                 "",
                 "slice worker started",
             );
-            if let Err(err) = self.run_worktree_setup(
-                run,
-                &slice.id,
-                attempt,
-                Some(&ledger.output_stem),
-                &worker_worktree,
-                config,
-                economics.clone(),
-                verification_cache.clone(),
-                cancel,
-            ) {
-                let _ =
-                    self.state
-                        .finish_worker_attempt(ledger.launch_id, "failed", &err.to_string());
-                return Err(err);
-            }
-            let output_path = store.output_path(&run.id, &format!("{}.json", ledger.output_stem));
             let runner_metadata = runner.metadata();
             let (mission_envelope, frontier_budget) = self.state.get_frontier_state(&run.id)?;
             let handoff = Handoff {
@@ -5089,6 +6852,7 @@ impl Manager {
                 run,
                 slice,
                 attempt,
+                active_launch_id,
                 &output_path,
                 &mut worker_result,
             )?;
@@ -5096,10 +6860,38 @@ impl Manager {
                 run,
                 slice,
                 attempt,
+                active_launch_id,
                 &output_path,
                 &mut worker_result,
             )?;
             artifact::write_json(&output_path, &worker_result)?;
+            if worker_result.status == "blocked" {
+                let summary = worker_result.summary.clone();
+                self.record_worker_attempt_failure(WorkerAttemptFailureRecord {
+                    run,
+                    slice,
+                    attempt,
+                    envelope_retry: 0,
+                    phase: "worker_result",
+                    failure_kind: "worker_reported_blocked",
+                    summary: &summary,
+                    evidence_path: &output_path,
+                    retry_disposition: "operator_intervention_required",
+                    repair_disposition: "none",
+                    primary_failure: Some(&summary),
+                    secondary_failures: &secondary_failures,
+                })?;
+                self.state.update_slice_status(
+                    &run.id,
+                    &slice.id,
+                    SliceStatus::Blocked,
+                    &summary,
+                )?;
+                let message = format!("worker reported blocked: {summary}");
+                self.state
+                    .finish_worker_attempt(active_launch_id, "failed", &message)?;
+                return Err(BlockedError::new(message).into());
+            }
             if let Err(err) = self.run_worktree_setup(
                 run,
                 &slice.id,
@@ -5243,18 +7035,6 @@ impl Manager {
                     attempts: attempt,
                     last_error: message.clone(),
                 })?;
-                self.state
-                    .finish_worker_attempt(active_launch_id, "failed", &message)?;
-                return Err(BlockedError::new(message).into());
-            }
-            if worker_result.status == "blocked" {
-                self.state.update_slice_status(
-                    &run.id,
-                    &slice.id,
-                    SliceStatus::Blocked,
-                    &worker_result.summary,
-                )?;
-                let message = format!("worker reported blocked: {}", worker_result.summary);
                 self.state
                     .finish_worker_attempt(active_launch_id, "failed", &message)?;
                 return Err(BlockedError::new(message).into());
@@ -5462,6 +7242,7 @@ impl Manager {
         run: &Run,
         slice: &Slice,
         attempt: usize,
+        launch_id: i64,
         output_path: &Path,
         result: &mut WorkerResult,
     ) -> Result<bool> {
@@ -5493,9 +7274,10 @@ impl Manager {
                 })
                 .into_iter()
                 .collect::<Vec<_>>();
-            let proposal = self.state.create_replan_proposal(
+            let proposal_id = format!("rp-worker-{launch_id}-candidate-{draft_index:03}");
+            let proposal = self.state.create_replan_proposal_once(
                 &run.id,
-                "",
+                &proposal_id,
                 ReplanProposalSource {
                     kind: "worker_candidate_followup_slice".to_string(),
                     slice_id: slice.id.clone(),
@@ -5532,8 +7314,9 @@ impl Manager {
             if let Some(index) = matching_disposition {
                 result.finding_dispositions[index].replan_proposal_id = proposal.id.clone();
             }
-            self.state.record_typed_workflow_event(
+            self.state.record_replan_evidence_event_once(
                 &run.id,
+                &proposal.id,
                 &workflow_events::WorkflowEvent::candidate_followup_created(
                     workflow_events::ReplanProposalEvidencePayload {
                         source: "worker".to_string(),
@@ -5656,6 +7439,7 @@ impl Manager {
         run: &Run,
         slice: &Slice,
         attempt: usize,
+        launch_id: i64,
         output_path: &Path,
         result: &mut WorkerResult,
     ) -> Result<()> {
@@ -5668,9 +7452,10 @@ impl Manager {
             let summary = finding
                 .map(|finding| finding.description.clone())
                 .unwrap_or_else(|| result.finding_dispositions[index].rationale.clone());
-            let proposal = self.state.create_replan_proposal(
+            let proposal_id = format!("rp-worker-{launch_id}-finding-{index:03}");
+            let proposal = self.state.create_replan_proposal_once(
                 &run.id,
-                "",
+                &proposal_id,
                 ReplanProposalSource {
                     kind: "worker_finding".to_string(),
                     slice_id: slice.id.clone(),
@@ -5697,8 +7482,9 @@ impl Manager {
                 "operator_review_required_for_worker_finding",
             )?;
             result.finding_dispositions[index].replan_proposal_id = proposal.id.clone();
-            self.state.record_typed_workflow_event(
+            self.state.record_replan_evidence_event_once(
                 &run.id,
+                &proposal.id,
                 &workflow_events::WorkflowEvent::finding_replan_created(
                     workflow_events::ReplanProposalEvidencePayload {
                         source: "worker".to_string(),
@@ -6214,37 +8000,35 @@ impl Manager {
             )?;
             return self.finish_invalid_worker_output_or_reemit(request, &invalid_artifact);
         };
-        let worker_result: WorkerResult =
-            match serde_json::from_value::<WorkerResultWire>(output.clone()) {
-                Ok(value) => value.into_domain(WorkerResultAuthority {
-                    slice_id: slice.id.clone(),
+        let worker_result: WorkerResult = match decode_worker_result_wire(output.clone()) {
+            Ok(value) => value.into_domain(WorkerResultAuthority {
+                slice_id: slice.id.clone(),
+                attempt,
+                launch_id: request.launch_id,
+            }),
+            Err(err) => {
+                *request.last_failure = format!("worker JSON did not match result model: {err}");
+                remember_attempt_failure(
+                    request.primary_failure,
+                    request.secondary_failures,
+                    request.last_failure,
+                );
+                let invalid_artifact = self.record_invalid_worker_output_attempt(
+                    run,
+                    slice,
                     attempt,
-                    launch_id: request.launch_id,
-                }),
-                Err(err) => {
-                    *request.last_failure =
-                        format!("worker JSON did not match result model: {err}");
-                    remember_attempt_failure(
-                        request.primary_failure,
-                        request.secondary_failures,
-                        request.last_failure,
-                    );
-                    let invalid_artifact = self.record_invalid_worker_output_attempt(
-                        run,
-                        slice,
-                        attempt,
-                        0,
-                        request.last_failure,
-                        request.worker_worktree,
-                        request.output_path,
-                        "envelope_retry_pending",
-                        "none",
-                        Some(output),
-                        RunnerTranscript::default(),
-                    )?;
-                    return self.finish_invalid_worker_output_or_reemit(request, &invalid_artifact);
-                }
-            };
+                    0,
+                    request.last_failure,
+                    request.worker_worktree,
+                    request.output_path,
+                    "envelope_retry_pending",
+                    "none",
+                    Some(output),
+                    RunnerTranscript::default(),
+                )?;
+                return self.finish_invalid_worker_output_or_reemit(request, &invalid_artifact);
+            }
+        };
         if let Err(err) = validate_worker_result(&worker_result, slice) {
             *request.last_failure = format!("worker JSON failed validation: {err}");
             remember_attempt_failure(
@@ -6423,35 +8207,34 @@ impl Manager {
                 )?;
                 return Ok(None);
             };
-            let mut worker_result: WorkerResult =
-                match serde_json::from_value::<WorkerResultWire>(output.clone()) {
-                    Ok(value) => value.into_domain(WorkerResultAuthority {
-                        slice_id: request.slice.id.clone(),
-                        attempt: request.attempt,
-                        launch_id: launch.ledger.launch_id,
-                    }),
-                    Err(err) => {
-                        self.record_invalid_worker_output_attempt(
-                            request.run,
-                            request.slice,
-                            request.attempt,
-                            repair_attempt,
-                            &format!("slice repair JSON did not match result model: {err}"),
-                            &repair_worktree,
-                            &launch.output_path,
-                            "slice_repair_exhausted",
-                            "slice_repair_failed",
-                            Some(output),
-                            RunnerTranscript::default(),
-                        )?;
-                        self.state.finish_worker_attempt(
-                            launch.ledger.launch_id,
-                            "failed",
-                            &format!("slice repair JSON did not match result model: {err}"),
-                        )?;
-                        return Ok(None);
-                    }
-                };
+            let mut worker_result: WorkerResult = match decode_worker_result_wire(output.clone()) {
+                Ok(value) => value.into_domain(WorkerResultAuthority {
+                    slice_id: request.slice.id.clone(),
+                    attempt: request.attempt,
+                    launch_id: launch.ledger.launch_id,
+                }),
+                Err(err) => {
+                    self.record_invalid_worker_output_attempt(
+                        request.run,
+                        request.slice,
+                        request.attempt,
+                        repair_attempt,
+                        &format!("slice repair JSON did not match result model: {err}"),
+                        &repair_worktree,
+                        &launch.output_path,
+                        "slice_repair_exhausted",
+                        "slice_repair_failed",
+                        Some(output),
+                        RunnerTranscript::default(),
+                    )?;
+                    self.state.finish_worker_attempt(
+                        launch.ledger.launch_id,
+                        "failed",
+                        &format!("slice repair JSON did not match result model: {err}"),
+                    )?;
+                    return Ok(None);
+                }
+            };
             if let Err(err) = validate_worker_result(&worker_result, request.slice) {
                 self.record_invalid_worker_output_attempt(
                     request.run,
@@ -6477,6 +8260,7 @@ impl Manager {
                 request.run,
                 request.slice,
                 request.attempt,
+                launch.ledger.launch_id,
                 &launch.output_path,
                 &mut worker_result,
             )?;
@@ -6484,6 +8268,7 @@ impl Manager {
                 request.run,
                 request.slice,
                 request.attempt,
+                launch.ledger.launch_id,
                 &launch.output_path,
                 &mut worker_result,
             )?;
@@ -6808,42 +8593,37 @@ impl Manager {
                 )?;
                 continue;
             };
-            let worker_result: WorkerResult =
-                match serde_json::from_value::<WorkerResultWire>(output.clone()) {
-                    Ok(value) => value.into_domain(WorkerResultAuthority {
-                        slice_id: slice.id.clone(),
+            let worker_result: WorkerResult = match decode_worker_result_wire(output.clone()) {
+                Ok(value) => value.into_domain(WorkerResultAuthority {
+                    slice_id: slice.id.clone(),
+                    attempt,
+                    launch_id: launch.ledger.launch_id,
+                }),
+                Err(err) => {
+                    last_failure =
+                        format!("worker envelope JSON did not match result model: {err}");
+                    remember_attempt_failure(primary_failure, secondary_failures, &last_failure);
+                    self.state.finish_worker_attempt(
+                        launch.ledger.launch_id,
+                        "failed",
+                        &last_failure,
+                    )?;
+                    last_artifact = self.record_invalid_worker_output_attempt(
+                        run,
+                        slice,
                         attempt,
-                        launch_id: launch.ledger.launch_id,
-                    }),
-                    Err(err) => {
-                        last_failure =
-                            format!("worker envelope JSON did not match result model: {err}");
-                        remember_attempt_failure(
-                            primary_failure,
-                            secondary_failures,
-                            &last_failure,
-                        );
-                        self.state.finish_worker_attempt(
-                            launch.ledger.launch_id,
-                            "failed",
-                            &last_failure,
-                        )?;
-                        last_artifact = self.record_invalid_worker_output_attempt(
-                            run,
-                            slice,
-                            attempt,
-                            envelope_retry,
-                            &last_failure,
-                            &retry_worktree,
-                            &launch.output_path,
-                            retry_disposition,
-                            "none",
-                            Some(output),
-                            RunnerTranscript::default(),
-                        )?;
-                        continue;
-                    }
-                };
+                        envelope_retry,
+                        &last_failure,
+                        &retry_worktree,
+                        &launch.output_path,
+                        retry_disposition,
+                        "none",
+                        Some(output),
+                        RunnerTranscript::default(),
+                    )?;
+                    continue;
+                }
+            };
             if let Err(err) = validate_worker_result(&worker_result, slice) {
                 last_failure = format!("worker envelope JSON failed validation: {err}");
                 remember_attempt_failure(primary_failure, secondary_failures, &last_failure);
@@ -6868,6 +8648,10 @@ impl Manager {
                 continue;
             }
             artifact::write_json(&launch.output_path, &worker_result)?;
+            let resolved_failure_summary = primary_failure
+                .take()
+                .unwrap_or_else(|| last_failure.clone());
+            let resolved_secondary_failures = std::mem::take(secondary_failures);
             self.state.record_workflow_event(
                 &run.id,
                 &workflow_events::WorkerEnvelopeRetrySucceededPayload {
@@ -6878,6 +8662,9 @@ impl Manager {
                     output_path: launch.output_path.to_string_lossy().to_string(),
                     previous_invalid_output: last_artifact.to_string_lossy().to_string(),
                     disposition: "valid_envelope_reemitted_existing_worker_head".to_string(),
+                    resolved_failure_kind: "invalid_worker_output".to_string(),
+                    resolved_failure_summary,
+                    resolved_secondary_failures,
                 },
             )?;
             return Ok(Some(ValidWorkerAttempt {
@@ -6914,10 +8701,53 @@ impl Manager {
         let latest_repair_launch = persisted_repair_launches
             .iter()
             .max_by_key(|launch| (launch.repair_ordinal, launch.launch_id));
-        let consumed_repair_budget = latest_repair_launch
+        let consumed_repair_budget = persisted_repair_launches
+            .iter()
+            .filter(|launch| launch.launched_at.is_some())
             .map(|launch| launch.repair_ordinal)
+            .max()
             .unwrap_or_default();
-        economics.set_repair_attempts(consumed_repair_budget);
+        if let Some(intent) =
+            self.recoverable_cockpit_worker_result_start(&run.id, INTEGRATION_REPAIR_SCOPE_ID)?
+            && let Some(recovered) =
+                self.recover_cockpit_integration_repair_result(run, &intent, context.trigger)?
+        {
+            return self.process_recovered_integration_repair_result(
+                run,
+                slices,
+                integration_worktree,
+                context.trigger,
+                runner.clone(),
+                &economics,
+                &intent,
+                recovered,
+            );
+        }
+        if let Some(intent) =
+            self.unresolved_cockpit_worker_start(&run.id, INTEGRATION_REPAIR_SCOPE_ID)?
+        {
+            if let Some(recovered) =
+                self.recover_cockpit_integration_repair_result(run, &intent, context.trigger)?
+            {
+                return self.process_recovered_integration_repair_result(
+                    run,
+                    slices,
+                    integration_worktree,
+                    context.trigger,
+                    runner.clone(),
+                    &economics,
+                    &intent,
+                    recovered,
+                );
+            }
+            if !self.try_reconcile_cockpit_worker_start(run, &intent)? {
+                return Err(BlockedError::new(format!(
+                    "integration repair launch {} has no authoritative terminal lifecycle outcome; refusing replacement until its cockpit resource is reconciled",
+                    intent.launch_identity
+                ))
+                .into());
+            }
+        }
         if let Some(launch) = latest_repair_launch.filter(|launch| launch.state == "succeeded") {
             let output_path = artifact::Store::new(&run.repo_path)
                 .output_path(&run.id, &format!("{}.json", launch.output_stem));
@@ -6946,7 +8776,6 @@ impl Manager {
         let mut next_repair_base = integration_repair_base.clone();
         let mut last_error = String::new();
         for attempt in consumed_repair_budget + 1..=DEFAULT_REPAIR_ATTEMPTS {
-            economics.set_repair_attempts(attempt);
             check_cancelled(cancel)?;
             let launch = self.prepare_integration_repair_launch(run, attempt, &next_repair_base)?;
             let _terminal_guard =
@@ -7081,8 +8910,7 @@ impl Manager {
                     .finish_worker_attempt(launch.ledger.launch_id, "failed", &last_error)?;
                 continue;
             };
-            let mut result: RepairResult = match serde_json::from_value::<RepairResultWire>(output)
-            {
+            let mut result: RepairResult = match decode_repair_result_wire(output) {
                 Ok(value) => value.into_domain(RepairResultAuthority {
                     trigger: context.trigger.to_string(),
                     attempt,
@@ -7275,6 +9103,220 @@ impl Manager {
             DEFAULT_REPAIR_ATTEMPTS,
             last_error
         ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_recovered_integration_repair_result(
+        &self,
+        run: &Run,
+        slices: &[Slice],
+        integration_worktree: &Path,
+        trigger: &str,
+        runner: Arc<dyn Runner>,
+        economics: &RunEconomicsRecorder,
+        intent: &workflow_events::CockpitWorkerStartIntentPayload,
+        recovered: RecoveredCockpitRepairAttempt,
+    ) -> Result<RepairResult> {
+        let RecoveredCockpitRepairAttempt {
+            ledger,
+            output_path,
+            worktree,
+            mut result,
+            usage,
+        } = recovered;
+        let attempt = ledger.repair_ordinal;
+        let metadata = runner.metadata();
+        economics.record_recovered_worker_call_once(agent_call(
+            "integration_repair",
+            INTEGRATION_REPAIR_SCOPE_ID,
+            attempt,
+            "integration-repair",
+            runner.name(),
+            &metadata,
+            "succeeded",
+            Duration::ZERO,
+            Duration::ZERO,
+            Some(&usage),
+            "",
+        ))?;
+        let created_candidate_proposal = self.create_repair_candidate_followup_slice_proposals(
+            run,
+            attempt,
+            &output_path,
+            &mut result,
+        )?;
+        let created_finding_proposal =
+            self.create_repair_finding_replan_proposals(run, attempt, &output_path, &mut result)?;
+        artifact::write_json(&output_path, &result)?;
+        if created_candidate_proposal || created_finding_proposal {
+            self.state.finish_recovered_worker_attempt(
+                ledger.launch_id,
+                "failed",
+                "integration repair requires an operator replan decision",
+            )?;
+            self.mark_recovered_cockpit_result_consumed(run, intent)?;
+            self.block_if_pending_replan(run, "integration repair follow-up proposal")?;
+        }
+        if result.status == "blocked" {
+            self.state.finish_recovered_worker_attempt(
+                ledger.launch_id,
+                "failed",
+                &result.summary,
+            )?;
+            self.mark_recovered_cockpit_result_consumed(run, intent)?;
+            return Err(BlockedError::new(format!(
+                "integration repair blocked: {}",
+                result.summary
+            ))
+            .into());
+        }
+        if result.status == "failed" {
+            self.state.finish_recovered_worker_attempt(
+                ledger.launch_id,
+                "failed",
+                &result.summary,
+            )?;
+            self.mark_recovered_cockpit_result_consumed(run, intent)?;
+            bail!(
+                "integration repair failed after {} attempts: {}",
+                DEFAULT_REPAIR_ATTEMPTS,
+                result.summary
+            );
+        }
+        let status = gitutil::status_porcelain(&worktree)?;
+        if !status.trim().is_empty() {
+            self.state.finish_recovered_worker_attempt(
+                ledger.launch_id,
+                "failed",
+                "integration repair left uncommitted changes",
+            )?;
+            self.mark_recovered_cockpit_result_consumed(run, intent)?;
+            bail!("integration repair left uncommitted changes");
+        }
+        let repair_head = gitutil::head_sha(&worktree)?;
+        let repair_base = gitutil::run(
+            &run.repo_path,
+            &["merge-base", &run.integration_branch, &ledger.branch],
+        )?
+        .trim()
+        .to_string();
+        if result.status == "no-op" && repair_head != repair_base {
+            self.state.finish_recovered_worker_attempt(
+                ledger.launch_id,
+                "failed",
+                "integration repair reported no-op after creating commits",
+            )?;
+            self.mark_recovered_cockpit_result_consumed(run, intent)?;
+            bail!("integration repair reported no-op after creating commits");
+        }
+        if result.status == "fixed" {
+            if result.commit_sha.is_empty() {
+                result.commit_sha = repair_head.clone();
+            }
+            let unauthorized =
+                repair_authority_violations(&worktree, &repair_base, &repair_head, slices)?;
+            if !unauthorized.is_empty() {
+                let proposal_id = self.create_repair_authority_proposal(
+                    run,
+                    attempt,
+                    &output_path,
+                    &repair_base,
+                    &repair_head,
+                    &unauthorized,
+                    &result,
+                )?;
+                result.findings.push(Finding {
+                    id: "repair-authority".to_string(),
+                    severity: "error".to_string(),
+                    action: "ask-user".to_string(),
+                    file: unauthorized.first().cloned().unwrap_or_default(),
+                    line: 0,
+                    description: format!(
+                        "integration repair changed out-of-authority paths: {}",
+                        unauthorized.join(", ")
+                    ),
+                });
+                result.finding_dispositions.push(FindingDisposition {
+                    finding_id: "repair-authority".to_string(),
+                    finding_index: 0,
+                    disposition: "proposed".to_string(),
+                    replan_proposal_id: proposal_id,
+                    rationale: format!(
+                        "repair revision {repair_head} requires operator approval before applying {}",
+                        unauthorized.join(", ")
+                    ),
+                });
+                artifact::write_json(&output_path, &result)?;
+                self.state.finish_recovered_worker_attempt(
+                    ledger.launch_id,
+                    "failed",
+                    "integration repair exceeded its authorized areas",
+                )?;
+                self.mark_recovered_cockpit_result_consumed(run, intent)?;
+                self.block_if_pending_replan(run, "integration repair authority proposal")?;
+            }
+            if result.commit_sha != repair_head {
+                let error = format!(
+                    "integration repair reported commit {} but branch {} resolves to {}",
+                    result.commit_sha, ledger.branch, repair_head
+                );
+                self.state
+                    .finish_recovered_worker_attempt(ledger.launch_id, "failed", &error)?;
+                self.mark_recovered_cockpit_result_consumed(run, intent)?;
+                return Err(BlockedError::new(error).into());
+            }
+            artifact::write_json(&output_path, &result)?;
+            self.journaled_integration_merge(IntegrationMergeRequest {
+                run,
+                integration_worktree,
+                kind: IntegrationMergeKind::IntegrationRepair,
+                slice_id: INTEGRATION_REPAIR_SCOPE_ID,
+                attempt,
+                launch_id: Some(ledger.launch_id),
+                source_branch: &ledger.branch,
+                source_commit: &repair_head,
+                message: &format!(
+                    "khazad(integration-repair): merge launch {}",
+                    ledger.launch_id
+                ),
+                completion: IntegrationMergeCompletion::IntegrationRepair {
+                    launch_id: ledger.launch_id,
+                    status: result.status.clone(),
+                    summary: result.summary.clone(),
+                },
+                conflict_slice: None,
+            })?;
+        } else {
+            artifact::write_json(&output_path, &result)?;
+            self.state
+                .finish_recovered_worker_attempt(ledger.launch_id, "succeeded", "")?;
+            self.state.record_workflow_event(
+                &run.id,
+                &workflow_events::IntegrationRepairCompletedPayload::new(
+                    &result.status,
+                    &result.summary,
+                    ledger.launch_id,
+                ),
+            )?;
+        }
+        self.mark_recovered_cockpit_result_consumed(run, intent)?;
+        self.state.record_workflow_event(
+            &run.id,
+            &workflow_events::RunIncidentPayload::warning(
+                "integration_repair_result_recovered",
+                format!(
+                    "recovered authoritative integration repair result for launch {} after daemon restart",
+                    ledger.launch_id
+                ),
+            )
+            .with_retryable(false)
+            .with_operator_action_required(false)
+            .with_extra("trigger", trigger)
+            .with_extra("launch_id", ledger.launch_id)
+            .with_extra("attempt", attempt)
+            .with_extra("artifact", output_path.to_string_lossy()),
+        )?;
+        Ok(result)
     }
 
     fn journaled_integration_merge(&self, request: IntegrationMergeRequest<'_>) -> Result<String> {
@@ -9609,7 +11651,9 @@ fn wait_for_pi_tui_worker_result(
     let mut next_observation = Instant::now();
     loop {
         if artifacts.result_path.exists() {
-            let data = parse_pi_tui_worker_result_artifact(artifacts)?;
+            let expected =
+                PiTuiWorkerResultContract::current(artifacts.result_schema_sha256.clone());
+            let data = parse_pi_tui_worker_result_artifact(artifacts, &expected)?;
             if let Some(sink) = &events {
                 sink(RunnerEvent::finished(None, Some(0)));
             }
@@ -9696,20 +11740,23 @@ impl Error for BlockedError {}
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentCallContext, DEFAULT_REPAIR_ATTEMPTS, DEFAULT_WORKER_ENVELOPE_RETRY_ATTEMPTS,
-        EconomicsStatusSnapshotGuard, INTEGRATION_REPAIR_SCOPE_ID, IntegrationMergeFaultStage,
-        IntegrationMergeRequest, IntegrationMode, IntegrationRepairContext, MAX_WORKER_ATTEMPTS,
-        Manager, RepairPolicy, ResumeOptions, RunEconomicsRecorder, RunLaunchFaultStage,
-        RunReadModelBuilder, RunReadModelOptions, StartOptions, VerificationCommandCache,
-        WorkerAttemptContext, check_failure_needs_operator, existing_completion_publication,
+        AgentCallContext, CockpitWorkerFaultStage, CockpitWorkerStartResource,
+        DEFAULT_REPAIR_ATTEMPTS, DEFAULT_SLICE_REPAIR_ATTEMPTS,
+        DEFAULT_WORKER_ENVELOPE_RETRY_ATTEMPTS, EconomicsStatusSnapshotGuard,
+        INTEGRATION_REPAIR_SCOPE_ID, IntegrationMergeFaultStage, IntegrationMergeRequest,
+        IntegrationMode, IntegrationRepairContext, MAX_VERIFICATION_RESUME_ATTEMPTS,
+        MAX_WORKER_ATTEMPTS, Manager, RepairPolicy, ResumeOptions, RunEconomicsRecorder,
+        RunLaunchFaultStage, RunReadModelBuilder, RunReadModelOptions, StartOptions,
+        VerificationCommandCache, WorkerAttemptContext, WorkerExecutionContext,
+        check_failure_needs_operator, existing_completion_publication, inject_cockpit_worker_fault,
         inject_integration_merge_fault, inject_run_launch_fault, queue_snapshot_hash,
         repair_authority_violations, should_run_integration_repair, validate_followup_slice_draft,
         validate_mission_envelope, validate_repair_result, validate_worker_result,
-        worker_attempt_retry_disposition,
+        worker_attempt_retry_disposition, wrapper_collection_terminal_source,
     };
     use crate::agent::{
-        CancellationToken, Job, PiRunner, ResultData, Runner, RunnerEvent, RunnerEventSink,
-        RunnerMetadata, Usage,
+        CancellationToken, Job, PiCommandSpec, PiRunner, ResultData, Runner, RunnerEvent,
+        RunnerEventSink, RunnerMetadata, Usage,
     };
     use crate::artifact::{self, Store as ArtifactStore};
     use crate::domain::{
@@ -9729,13 +11776,15 @@ mod tests {
         IntegrationMergeTransactionFaultStage, Store as StateStore, WorkerQuestionDecisionCommand,
         inject_integration_merge_transaction_fault,
     };
+    use crate::workflow::cockpit::{set_test_default_cockpit_enabled, set_test_default_herdr_bin};
     use crate::workflow::events as workflow_events;
     use anyhow::{Result, anyhow};
     use chrono::Utc;
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -9930,6 +11979,27 @@ mod tests {
     }
 
     #[derive(Default)]
+    struct CountingFakeRunner {
+        calls: AtomicUsize,
+    }
+
+    impl Runner for CountingFakeRunner {
+        fn run(
+            &self,
+            job: Job,
+            cancel: CancellationToken,
+            events: Option<RunnerEventSink>,
+        ) -> Result<ResultData> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            FakeRunner.run(job, cancel, events)
+        }
+
+        fn name(&self) -> &str {
+            "fake"
+        }
+    }
+
+    #[derive(Default)]
     struct BudgetExhaustingRunner {
         calls: AtomicUsize,
     }
@@ -10097,7 +12167,8 @@ mod tests {
             raw_output_stem: None,
         };
 
-        let economics = RunEconomicsRecorder::new("test", true, 1, 0);
+        let economics =
+            RunEconomicsRecorder::new("test", true, 1, 2, 1, 0, MAX_VERIFICATION_RESUME_ATTEMPTS);
         let outcome = manager.run_recorded_agent_job(
             Arc::new(OperatorPauseRunner { fail }),
             job,
@@ -10147,6 +12218,1644 @@ mod tests {
 
         assert_eq!(modern.cockpit_launch_identity(), 41);
         assert_eq!(legacy.cockpit_launch_identity(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_direct_pi_uses_durable_wrapper_ownership() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let artifacts = ArtifactStore::new(repo.path());
+        artifacts.ensure_layout()?;
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().join("khazad-home"),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let run = test_run("run-durable-direct-wrapper", repo.path(), "slice-001")?;
+        state.insert_run(&run)?;
+        let ledger = state.allocate_worker_attempt(
+            &run.id,
+            "slice-001",
+            1,
+            1,
+            0,
+            0,
+            "slice-worker",
+            &home.path().join("workers"),
+        )?;
+        state.mark_worker_attempt_launched(ledger.launch_id)?;
+        let fake_pi = home.path().join("fake-pi");
+        fs::write(
+            &fake_pi,
+            r#"#!/bin/sh
+if [ "${1-}" = "__khazad_atomic_json_write_v1" ]; then
+  target=$2
+  temporary="${target}.test.$$"
+  cat > "$temporary"
+  mv "$temporary" "$target"
+  exit 0
+fi
+printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"{\"status\":\"complete\",\"summary\":\"direct wrapper result\"}"}]}]}'
+"#,
+        )?;
+        let mut permissions = fs::metadata(&fake_pi)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&fake_pi, permissions)?;
+        let _child_binary_guard = TestChildBinaryGuard::install(fake_pi.clone());
+        let runner = Arc::new(PiRunner {
+            bin: fake_pi.to_string_lossy().to_string(),
+            extra_args: Vec::new(),
+            metadata: RunnerMetadata::default(),
+        });
+        let config = WorkflowConfig::default();
+        let context = WorkerAttemptContext::new(
+            &run.id,
+            "worker",
+            "slice-001",
+            1,
+            Some(ledger.launch_id),
+            Some(&ledger.output_stem),
+            &config,
+            false,
+        );
+        let output_path = artifacts.output_path(&run.id, &format!("{}.json", ledger.output_stem));
+        let result = Manager::new(paths, state.clone()).run_recorded_slice_worker_job(
+            runner,
+            Job {
+                kind: "worker".to_string(),
+                prompt: "return a result".to_string(),
+                cwd: repo.path().to_path_buf(),
+                json_schema: super::WORKER_RESULT_SCHEMA.to_string(),
+                env: BTreeMap::new(),
+                termination_grace_seconds: 1,
+                runtime: RuntimeConfig::default(),
+                raw_output_stem: None,
+            },
+            &CancellationToken::new(),
+            context,
+            &RunEconomicsRecorder::new(
+                "test",
+                true,
+                1,
+                DEFAULT_WORKER_ENVELOPE_RETRY_ATTEMPTS,
+                DEFAULT_SLICE_REPAIR_ATTEMPTS,
+                DEFAULT_REPAIR_ATTEMPTS,
+                MAX_VERIFICATION_RESUME_ATTEMPTS,
+            ),
+            AgentCallContext {
+                phase: "worker",
+                slice_id: "slice-001",
+                attempt: 1,
+                launch_id: Some(ledger.launch_id),
+                launch_stem: Some(&ledger.output_stem),
+            },
+            &run,
+            CockpitMode::Direct,
+            &output_path,
+        )?;
+        assert_eq!(result.output.unwrap()["summary"], "direct wrapper result");
+        let resources = state.list_cockpit_worker_resources(&run.id)?;
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].launch_id, Some(ledger.launch_id));
+        assert_eq!(resources[0].source_of_truth, "kd_direct_wrapper_artifacts");
+        assert_eq!(
+            resources[0].terminal_state,
+            "cockpit_worker_result_consumed"
+        );
+        assert!(Path::new(&resources[0].result_path).is_file());
+        let events = state.get_events(&run.id, 500)?;
+        let intent_id = events
+            .iter()
+            .find(|event| event.typ == workflow_events::COCKPIT_WORKER_START_INTENT)
+            .expect("direct start intent")
+            .id;
+        let terminal_id = events
+            .iter()
+            .find(|event| {
+                event.typ == workflow_events::RUN_INCIDENT
+                    && event.payload["kind"] == "cockpit_worker_terminal_observed"
+                    && event.payload["source_of_truth"] == "wrapper_result_published"
+            })
+            .expect("direct terminal evidence")
+            .id;
+        assert!(intent_id < terminal_id);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_direct_crash_blocks_relaunch_then_replays_published_result() -> Result<()> {
+        exercise_direct_wrapper_restart_recovery(
+            "run-direct-restart-replay",
+            CockpitMode::Direct,
+            false,
+            "direct_mode_before_external_start",
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn definitely_not_started_fallback_crash_blocks_relaunch_then_replays_result() -> Result<()> {
+        exercise_direct_wrapper_restart_recovery(
+            "run-fallback-restart-replay",
+            CockpitMode::Herdr,
+            true,
+            "definitely_not_started",
+        )
+    }
+
+    #[cfg(unix)]
+    fn exercise_direct_wrapper_restart_recovery(
+        run_id: &str,
+        cockpit_mode: CockpitMode,
+        fail_herdr_before_pi: bool,
+        expected_pre_direct_terminal_source: &str,
+    ) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let base_sha = gitutil::head_sha(repo.path())?;
+        let artifacts = ArtifactStore::new(repo.path());
+        artifacts.ensure_layout()?;
+        let worker_slice = slice("slice-001");
+        artifacts.write_slice(&worker_slice, true)?;
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().join("khazad-home"),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let run = test_run(run_id, repo.path(), "slice-001")?;
+        state.insert_run(&run)?;
+        let worker_worktree_root = paths.repo_worktree_dir(&run.repo_id, &run.id);
+        let ledger = state.allocate_worker_attempt(
+            &run.id,
+            "slice-001",
+            1,
+            1,
+            0,
+            0,
+            "slice-worker",
+            &worker_worktree_root,
+        )?;
+        let worker_worktree = PathBuf::from(&ledger.worktree);
+        gitutil::worktree_add(repo.path(), &worker_worktree, &ledger.branch, &base_sha)?;
+        fs::write(worker_worktree.join("slice-001.txt"), "implemented\n")?;
+        gitutil::run(&worker_worktree, &["add", "slice-001.txt"])?;
+        gitutil::run(
+            &worker_worktree,
+            &["commit", "-m", "implement restart-recovered slice"],
+        )?;
+        let worker_sha = gitutil::head_sha(&worker_worktree)?;
+        state.mark_worker_attempt_launched(ledger.launch_id)?;
+        state.upsert_slice_run(&SliceRun {
+            run_id: run.id.clone(),
+            slice_id: "slice-001".to_string(),
+            status: SliceStatus::Running,
+            branch: ledger.branch.clone(),
+            commit_sha: String::new(),
+            attempts: 1,
+            last_error: String::new(),
+        })?;
+
+        let release = home.path().join("release-direct-pi");
+        let worker_result = json!({
+            "status": "complete",
+            "summary": "direct result published after daemon loss",
+            "commit_sha": worker_sha,
+            "changed_files": ["slice-001.txt"],
+            "acceptance_status": [{
+                "criterion": "done",
+                "status": "satisfied",
+                "evidence": "slice-001.txt contains the implementation"
+            }]
+        });
+        let pi_event = json!({
+            "type": "agent_end",
+            "messages": [{
+                "role": "assistant",
+                "content": [{"type": "text", "text": worker_result.to_string()}]
+            }]
+        });
+        let fake_pi = home.path().join("delayed-fake-pi");
+        fs::write(
+            &fake_pi,
+            format!(
+                r#"#!/bin/sh
+if [ "${{1-}}" = "__khazad_atomic_json_write_v1" ]; then
+  target=$2
+  temporary="${{target}}.test.$$"
+  cat > "$temporary"
+  mv "$temporary" "$target"
+  exit 0
+fi
+while [ ! -f "$KHAZAD_TEST_RELEASE" ]; do
+  sleep 0.02
+done
+cat <<'KHAZAD_TEST_EVENT'
+{pi_event}
+KHAZAD_TEST_EVENT
+"#
+            ),
+        )?;
+        let mut permissions = fs::metadata(&fake_pi)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&fake_pi, permissions)?;
+        let _child_binary_guard = TestChildBinaryGuard::install(fake_pi.clone());
+
+        let cockpit_fixture = tempfile::tempdir()?;
+        let _cockpit_guard = if fail_herdr_before_pi {
+            let failing_herdr = cockpit_fixture.path().join("failing-herdr");
+            fs::write(
+                &failing_herdr,
+                "#!/bin/sh\necho 'injected Herdr pre-start failure' >&2\nexit 17\n",
+            )?;
+            let mut permissions = fs::metadata(&failing_herdr)?.permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&failing_herdr, permissions)?;
+            Some(TestDefaultCockpitGuard::install(failing_herdr))
+        } else {
+            None
+        };
+
+        let config = WorkflowConfig::default();
+        let context = WorkerAttemptContext::new(
+            &run.id,
+            "worker",
+            "slice-001",
+            1,
+            Some(ledger.launch_id),
+            Some(&ledger.output_stem),
+            &config,
+            false,
+        );
+        let output_path = artifacts.output_path(&run.id, &format!("{}.json", ledger.output_stem));
+        let mut env = BTreeMap::new();
+        env.insert(
+            "KHAZAD_TEST_RELEASE".to_string(),
+            release.to_string_lossy().to_string(),
+        );
+        let job = Job {
+            kind: "worker".to_string(),
+            prompt: "return the prepared worker result".to_string(),
+            cwd: worker_worktree.clone(),
+            json_schema: super::WORKER_RESULT_SCHEMA.to_string(),
+            env,
+            termination_grace_seconds: 1,
+            runtime: RuntimeConfig::default(),
+            raw_output_stem: None,
+        };
+        let recovery_job = job.clone();
+        let manager = Manager::new(paths.clone(), state.clone());
+        inject_cockpit_worker_fault(
+            CockpitWorkerFaultStage::AfterDirectWrapperStartBeforeCollection,
+        );
+        let crash = manager
+            .run_herdr_worker_or_direct(
+                PiCommandSpec {
+                    bin: fake_pi.to_string_lossy().to_string(),
+                    args: Vec::new(),
+                },
+                job,
+                CancellationToken::new(),
+                None,
+                &context,
+                &run,
+                cockpit_mode,
+                &output_path,
+            )
+            .expect_err("fault must leave the durable direct wrapper running");
+        assert!(
+            crash
+                .to_string()
+                .contains("injected crash after durable direct wrapper start")
+        );
+
+        let events = state.get_events(&run.id, 500)?;
+        assert!(events.iter().any(|event| {
+            event.typ == workflow_events::RUN_INCIDENT
+                && event.payload["kind"] == "cockpit_worker_terminal_observed"
+                && event.payload["source_of_truth"] == expected_pre_direct_terminal_source
+        }));
+        assert!(events.iter().any(|event| {
+            event.typ == workflow_events::RUN_INCIDENT
+                && event.payload["kind"] == "cockpit_worker_fallback"
+        }));
+        if fail_herdr_before_pi {
+            assert!(events.iter().any(|event| {
+                event.typ == workflow_events::COCKPIT_WORKER_START_INTENT
+                    && event.payload["source_of_truth"] == "kd_artifact_files"
+            }));
+        }
+        assert!(events.iter().any(|event| {
+            event.typ == workflow_events::COCKPIT_WORKER_START_INTENT
+                && event.payload["source_of_truth"] == "kd_direct_wrapper_artifacts"
+        }));
+        let resources = state.list_cockpit_worker_resources(&run.id)?;
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].source_of_truth, "kd_direct_wrapper_artifacts");
+        assert!(resources[0].terminal_state.is_empty());
+        assert!(!Path::new(&resources[0].result_path).exists());
+
+        state.reconcile_unlaunched_worker_attempts(
+            &run.id,
+            "simulate daemon loss after durable direct wrapper start",
+        )?;
+        drop(manager);
+        drop(state);
+
+        let reopened = StateStore::open(paths.db_file())?;
+        let restarted = Manager::new(paths.clone(), reopened.clone());
+        let runner = Arc::new(CountingFakeRunner::default());
+        let economics = RunEconomicsRecorder::new(
+            "targeted",
+            false,
+            3,
+            DEFAULT_WORKER_ENVELOPE_RETRY_ATTEMPTS,
+            DEFAULT_SLICE_REPAIR_ATTEMPTS,
+            DEFAULT_REPAIR_ATTEMPTS,
+            MAX_VERIFICATION_RESUME_ATTEMPTS,
+        )
+        .with_durable_store(reopened.clone(), run.id.clone())?;
+        let execution = WorkerExecutionContext {
+            run: run.clone(),
+            execution_epoch: 1,
+            root_worktree: repo.path().to_path_buf(),
+            slice_base_sha: base_sha.clone(),
+            dependency_summary: BTreeMap::new(),
+            cancel: CancellationToken::new(),
+            runner: runner.clone(),
+            config: config.clone(),
+            cockpit_mode,
+            economics,
+            verification_cache: VerificationCommandCache::default(),
+            native_pi_tui_worker: false,
+        };
+        let blocked = match restarted.run_slice_worker(&worker_slice, &execution) {
+            Ok(_) => panic!("a live direct wrapper must block replacement after restart"),
+            Err(err) => err,
+        };
+        assert!(
+            blocked
+                .to_string()
+                .contains("no authoritative terminal lifecycle outcome")
+        );
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+        drop(execution);
+        drop(restarted);
+        drop(reopened);
+
+        fs::write(&release, b"release\n")?;
+        let wrapper_artifacts = artifacts.pi_wrapper_artifacts_for_output_path(&output_path)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !wrapper_artifacts.exit_path.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            wrapper_artifacts.exit_path.exists(),
+            "orphaned direct wrapper did not finish after release"
+        );
+        assert!(
+            crate::agent::recover_pi_wrapper_result_artifact(&recovery_job, &wrapper_artifacts)?
+                .is_some(),
+            "terminal direct wrapper stdout was not recoverable"
+        );
+        assert!(
+            wrapper_artifacts.result_path.exists(),
+            "recovery did not publish the launch-bound direct result"
+        );
+
+        let recovered_state = StateStore::open(paths.db_file())?;
+        let previous = recovered_state
+            .load_run_economics(&run.id)?
+            .expect("restart economics");
+        let recovered_economics = RunEconomicsRecorder::new(
+            "targeted",
+            false,
+            3,
+            DEFAULT_WORKER_ENVELOPE_RETRY_ATTEMPTS,
+            DEFAULT_SLICE_REPAIR_ATTEMPTS,
+            DEFAULT_REPAIR_ATTEMPTS,
+            MAX_VERIFICATION_RESUME_ATTEMPTS,
+        )
+        .with_previous_snapshot(previous)
+        .with_durable_store(recovered_state.clone(), run.id.clone())?;
+        let recovered_manager = Manager::new(paths, recovered_state.clone());
+        let recovered_execution = WorkerExecutionContext {
+            run: run.clone(),
+            execution_epoch: 1,
+            root_worktree: repo.path().to_path_buf(),
+            slice_base_sha: base_sha,
+            dependency_summary: BTreeMap::new(),
+            cancel: CancellationToken::new(),
+            runner: runner.clone(),
+            config,
+            cockpit_mode,
+            economics: recovered_economics,
+            verification_cache: VerificationCommandCache::default(),
+            native_pi_tui_worker: false,
+        };
+        let outcome = recovered_manager.run_slice_worker(&worker_slice, &recovered_execution)?;
+        assert_eq!(outcome.launch_id, ledger.launch_id);
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+        let launches = recovered_state.list_worker_attempt_ledger(&run.id, "slice-001")?;
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].state, "succeeded");
+        let resources = recovered_state.list_cockpit_worker_resources(&run.id)?;
+        assert_eq!(resources.len(), 1);
+        assert_eq!(
+            resources[0].terminal_state,
+            "cockpit_worker_result_consumed"
+        );
+        assert_eq!(resources[0].source_of_truth, "kd_direct_wrapper_artifacts");
+        let durable_economics = recovered_state
+            .load_run_economics(&run.id)?
+            .expect("recovered durable economics");
+        assert_eq!(durable_economics.agent_call_count, 1);
+        assert_eq!(durable_economics.agent_calls[0].kind, "slice-worker");
+        Ok(())
+    }
+
+    #[test]
+    fn published_envelope_retry_result_replays_original_kind_and_economics() -> Result<()> {
+        exercise_recovered_slice_worker_kind(
+            "run-recover-envelope-retry",
+            "slice-envelope-retry",
+            0,
+            1,
+            "slice_worker_envelope_retry",
+        )
+    }
+
+    #[test]
+    fn published_slice_repair_result_replays_original_kind_and_economics() -> Result<()> {
+        exercise_recovered_slice_worker_kind(
+            "run-recover-slice-repair",
+            "slice-repair",
+            1,
+            0,
+            "slice_repair",
+        )
+    }
+
+    fn exercise_recovered_slice_worker_kind(
+        run_id: &str,
+        recovered_kind: &str,
+        repair_ordinal: usize,
+        envelope_retry_ordinal: usize,
+        expected_phase: &str,
+    ) -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let base_sha = gitutil::head_sha(repo.path())?;
+        let artifacts = ArtifactStore::new(repo.path());
+        artifacts.ensure_layout()?;
+        let worker_slice = slice("slice-001");
+        artifacts.write_slice(&worker_slice, true)?;
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().join("khazad-home"),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let run = test_run(run_id, repo.path(), "slice-001")?;
+        state.insert_run(&run)?;
+        let worktree_root = paths.repo_worktree_dir(&run.repo_id, &run.id);
+
+        let primary = state.allocate_worker_attempt(
+            &run.id,
+            "slice-001",
+            1,
+            1,
+            0,
+            0,
+            "slice-worker",
+            &worktree_root,
+        )?;
+        state.mark_worker_attempt_launched(primary.launch_id)?;
+        state.finish_worker_attempt(
+            primary.launch_id,
+            "failed",
+            "primary worker evidence required a bounded follow-up",
+        )?;
+
+        let recovered = state.allocate_worker_attempt(
+            &run.id,
+            "slice-001",
+            1,
+            1,
+            repair_ordinal,
+            envelope_retry_ordinal,
+            recovered_kind,
+            &worktree_root,
+        )?;
+        let recovered_worktree = PathBuf::from(&recovered.worktree);
+        gitutil::worktree_add(
+            repo.path(),
+            &recovered_worktree,
+            &recovered.branch,
+            &base_sha,
+        )?;
+        fs::write(
+            recovered_worktree.join("slice-001.txt"),
+            format!("implemented by {recovered_kind}\n"),
+        )?;
+        gitutil::run(&recovered_worktree, &["add", "slice-001.txt"])?;
+        gitutil::run(
+            &recovered_worktree,
+            &["commit", "-m", "implement recovered follow-up"],
+        )?;
+        let recovered_head = gitutil::head_sha(&recovered_worktree)?;
+        let schema_sha256 = format!(
+            "{:x}",
+            Sha256::digest(super::WORKER_RESULT_SCHEMA.as_bytes())
+        );
+        state.bind_worker_result_contract(
+            &run.id,
+            recovered.launch_id,
+            "khazad_owned_wrapper_artifacts",
+            1,
+            &schema_sha256,
+        )?;
+        state.mark_worker_attempt_launched(recovered.launch_id)?;
+        let output_path =
+            artifacts.output_path(&run.id, &format!("{}.json", recovered.output_stem));
+        let wrapper_artifacts = artifacts.pi_wrapper_artifacts_for_output_path(&output_path)?;
+        artifact::write_json(
+            &wrapper_artifacts.result_path,
+            &json!({
+                "source": "khazad_owned_wrapper_artifacts",
+                "result_contract_sha256": schema_sha256,
+                "output": {
+                    "status": "complete",
+                    "summary": format!("published {recovered_kind} result survived restart"),
+                    "commit_sha": recovered_head,
+                    "changed_files": ["slice-001.txt"],
+                    "acceptance_status": [{
+                        "criterion": "done",
+                        "status": "satisfied",
+                        "evidence": "slice-001.txt contains the recovered implementation"
+                    }]
+                },
+                "usage": {"input_tokens": 23, "output_tokens": 13}
+            }),
+        )?;
+        let manager = Manager::new(paths.clone(), state.clone());
+        let attempt_context = WorkerAttemptContext::new(
+            &run.id,
+            expected_phase,
+            "slice-001",
+            1,
+            Some(recovered.launch_id),
+            Some(&recovered.output_stem),
+            &WorkflowConfig::default(),
+            false,
+        );
+        manager.record_cockpit_worker_start_intent(
+            &run,
+            &attempt_context,
+            CockpitMode::Direct,
+            CockpitWorkerStartResource {
+                source_of_truth: "kd_direct_wrapper_artifacts",
+                kind: "wrapper_status_path",
+                identity: &wrapper_artifacts.status_path.to_string_lossy(),
+                result_path: &wrapper_artifacts.result_path,
+            },
+        )?;
+        manager.record_cockpit_resource_terminal(
+            &run,
+            &attempt_context,
+            "cockpit_worker_terminal_observed",
+            "wrapper_result_published",
+        )?;
+        state.reconcile_unlaunched_worker_attempts(
+            &run.id,
+            "simulate daemon restart after follow-up result publication",
+        )?;
+        drop(manager);
+        drop(state);
+
+        let reopened = StateStore::open(paths.db_file())?;
+        let runner = Arc::new(CountingFakeRunner::default());
+        let economics = RunEconomicsRecorder::new(
+            "targeted",
+            false,
+            3,
+            DEFAULT_WORKER_ENVELOPE_RETRY_ATTEMPTS,
+            DEFAULT_SLICE_REPAIR_ATTEMPTS,
+            DEFAULT_REPAIR_ATTEMPTS,
+            MAX_VERIFICATION_RESUME_ATTEMPTS,
+        )
+        .with_durable_store(reopened.clone(), run.id.clone())?;
+        let manager = Manager::new(paths, reopened.clone());
+        let execution = WorkerExecutionContext {
+            run: run.clone(),
+            execution_epoch: 1,
+            root_worktree: repo.path().to_path_buf(),
+            slice_base_sha: base_sha,
+            dependency_summary: BTreeMap::new(),
+            cancel: CancellationToken::new(),
+            runner: runner.clone(),
+            config: WorkflowConfig::default(),
+            cockpit_mode: CockpitMode::Direct,
+            economics,
+            verification_cache: VerificationCommandCache::default(),
+            native_pi_tui_worker: false,
+        };
+        let outcome = manager.run_slice_worker(&worker_slice, &execution)?;
+        assert_eq!(outcome.launch_id, recovered.launch_id);
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+        let launches = reopened.list_worker_attempt_ledger(&run.id, "slice-001")?;
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[0].state, "failed");
+        assert_eq!(launches[1].kind, recovered_kind);
+        assert_eq!(launches[1].state, "succeeded");
+        let durable_economics = reopened
+            .load_run_economics(&run.id)?
+            .expect("recovered follow-up economics");
+        assert_eq!(durable_economics.agent_call_count, 1);
+        assert_eq!(durable_economics.agent_calls[0].phase, expected_phase);
+        assert_eq!(durable_economics.agent_calls[0].kind, recovered_kind);
+        assert_eq!(durable_economics.agent_calls[0].input_tokens, 23);
+        assert_eq!(durable_economics.agent_calls[0].output_tokens, 13);
+        assert_eq!(durable_economics.implementation_attempts, 1);
+        assert_eq!(durable_economics.transport_attempts, 2);
+        assert_eq!(
+            durable_economics.worker_envelope_attempts,
+            usize::from(recovered_kind == "slice-envelope-retry")
+        );
+        assert_eq!(
+            durable_economics.slice_repair_attempts,
+            usize::from(recovered_kind == "slice-repair")
+        );
+        Ok(())
+    }
+
+    struct TestChildBinaryGuard;
+
+    impl TestChildBinaryGuard {
+        fn install(path: PathBuf) -> Self {
+            crate::paths::set_test_child_binary(Some(path));
+            Self
+        }
+    }
+
+    impl Drop for TestChildBinaryGuard {
+        fn drop(&mut self) {
+            crate::paths::set_test_child_binary(None);
+        }
+    }
+
+    struct TestDefaultCockpitGuard;
+
+    impl TestDefaultCockpitGuard {
+        fn install(bin: PathBuf) -> Self {
+            set_test_default_herdr_bin(Some(bin));
+            set_test_default_cockpit_enabled(true);
+            Self
+        }
+    }
+
+    impl Drop for TestDefaultCockpitGuard {
+        fn drop(&mut self) {
+            set_test_default_cockpit_enabled(false);
+            set_test_default_herdr_bin(None);
+        }
+    }
+
+    fn fake_reconciliation_herdr(
+        directory: &tempfile::TempDir,
+        workspace_label: &str,
+    ) -> Result<(PathBuf, PathBuf)> {
+        let state_path = directory.path().join("herdr-state.json");
+        artifact::write_json(
+            &state_path,
+            &json!({
+                "starts": 0,
+                "closes": 0,
+                "next_pane": 3,
+                "next_tab": 2,
+                "agents": {},
+                "panes": [
+                    {"pane_id":"w1:p1","workspace_id":"w1","tab_id":"w1:t1","label":"Worker region (pending)"},
+                    {"pane_id":"w1:p2","workspace_id":"w1","tab_id":"w1:t1","label":"Dashboard"}
+                ]
+            }),
+        )?;
+        let script_path = directory.path().join("herdr");
+        let state_json = serde_json::to_string(&state_path.to_string_lossy())?;
+        let label_json = serde_json::to_string(workspace_label)?;
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json
+import pathlib
+import sys
+STATE = pathlib.Path({state_json})
+WORKSPACE_LABEL = {label_json}
+
+def load(): return json.loads(STATE.read_text())
+def save(state): STATE.write_text(json.dumps(state))
+def ok(result):
+    print(json.dumps({{"result": result}})); sys.exit(0)
+def fail(code, message):
+    print(json.dumps({{"error": {{"code": code, "message": message}}, "id": "manager-fault-test"}})); sys.exit(1)
+def pane(state, pane_id):
+    return next((item for item in state["panes"] if item["pane_id"] == pane_id), None)
+def next_pane(state, workspace_id):
+    pane_id = f"{{workspace_id}}:p{{state['next_pane']}}"; state["next_pane"] += 1; return pane_id
+
+args = sys.argv[1:]
+state = load()
+if args[:2] == ["workspace", "list"]:
+    ok({{"workspaces": [{{"workspace_id": "w1", "label": WORKSPACE_LABEL}}]}})
+if args[:2] == ["pane", "list"]:
+    workspace_id = args[args.index("--workspace") + 1]
+    panes = [item for item in state["panes"] if item["workspace_id"] == workspace_id]
+    if "--tab" in args:
+        tab_id = args[args.index("--tab") + 1]; panes = [item for item in panes if item["tab_id"] == tab_id]
+    ok({{"panes": panes}})
+if args[:2] == ["pane", "layout"]:
+    pane_id = args[args.index("--pane") + 1]
+    if pane(state, pane_id) is None: fail("pane_not_found", "pane not found")
+    ok({{"pane": {{"pane_id": pane_id}}}})
+if args[:2] == ["tab", "create"]:
+    workspace_id = args[args.index("--workspace") + 1]
+    tab_id = f"{{workspace_id}}:t{{state['next_tab']}}"; state["next_tab"] += 1
+    pane_id = next_pane(state, workspace_id)
+    state["panes"].append({{"pane_id":pane_id,"workspace_id":workspace_id,"tab_id":tab_id,"label":""}})
+    save(state); ok({{"tab":{{"tab_id":tab_id}},"root_pane":{{"pane_id":pane_id}}}})
+if args[:2] == ["agent", "start"]:
+    name = args[2]; tab_id = args[args.index("--tab") + 1]; workspace_id = "w1"
+    pane_id = next_pane(state, workspace_id); state["starts"] += 1
+    state["agents"][name] = pane_id
+    state["panes"].append({{"pane_id":pane_id,"workspace_id":workspace_id,"tab_id":tab_id,"label":""}})
+    save(state); ok({{"agent":{{"pane_id":pane_id,"terminal_id":f"term-{{pane_id}}"}}}})
+if args[:2] == ["agent", "get"]:
+    name = args[2]; pane_id = state["agents"].get(name)
+    if pane_id is None or pane(state, pane_id) is None: fail("agent_not_found", f"agent target {{name}} not found")
+    ok({{"agent":{{"pane_id":pane_id,"terminal_id":f"term-{{pane_id}}"}}}})
+if args[:2] == ["pane", "rename"]:
+    item = pane(state, args[2])
+    if item is None: fail("pane_not_found", "pane not found")
+    item["label"] = " ".join(args[3:]); save(state); ok({{"pane":{{"pane_id":args[2]}}}})
+if args[:2] == ["pane", "move"]:
+    item = pane(state, args[2]); target = pane(state, args[args.index("--target-pane") + 1])
+    if item is None or target is None: fail("pane_not_found", "pane not found")
+    item["tab_id"] = args[args.index("--tab") + 1]; save(state); ok({{"pane":{{"pane_id":args[2]}}}})
+if args[:2] == ["pane", "close"]:
+    pane_id = args[2]
+    if pane(state, pane_id) is None: fail("pane_not_found", "pane not found")
+    state["panes"] = [item for item in state["panes"] if item["pane_id"] != pane_id]
+    removed = [name for name, value in state["agents"].items() if value == pane_id]
+    for name in removed: del state["agents"][name]
+    state["closes"] += 1; save(state); ok({{"closed":pane_id}})
+fail("unsupported", "unsupported command: " + " ".join(args))
+"#
+        );
+        fs::write(&script_path, script)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&script_path)?.permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&script_path, permissions)?;
+        }
+        Ok((script_path, state_path))
+    }
+
+    #[test]
+    fn post_start_fault_closes_presentation_but_preserves_unresolved_launch_ownership() -> Result<()>
+    {
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().join("khazad-home"),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let run = test_run("kd-post-start-recovery", repo.path(), "slice-001")?;
+        state.insert_run(&run)?;
+        let manager = Manager::new(paths.clone(), state.clone());
+        let fixture = tempfile::tempdir()?;
+        let (herdr_bin, herdr_state_path) =
+            fake_reconciliation_herdr(&fixture, &format!("Khazad-Doom {}", run.id))?;
+        let _cockpit_guard = TestDefaultCockpitGuard::install(herdr_bin);
+        let config = WorkflowConfig::default();
+        let ledger = state.allocate_worker_attempt(
+            &run.id,
+            "slice-001",
+            1,
+            1,
+            0,
+            0,
+            "slice-worker",
+            &home.path().join("worktrees"),
+        )?;
+        state.mark_worker_attempt_launched(ledger.launch_id)?;
+        let context = WorkerAttemptContext::new(
+            &run.id,
+            "worker",
+            "slice-001",
+            1,
+            Some(ledger.launch_id),
+            Some(&ledger.output_stem),
+            &config,
+            true,
+        );
+        let output_path = ArtifactStore::new(repo.path())
+            .output_path(&run.id, &format!("{}.json", ledger.output_stem));
+        let job = Job {
+            kind: "worker".to_string(),
+            prompt: "test".to_string(),
+            cwd: repo.path().to_path_buf(),
+            json_schema: crate::workflow::schema::WORKER_RESULT_SCHEMA.to_string(),
+            env: BTreeMap::new(),
+            termination_grace_seconds: 1,
+            runtime: RuntimeConfig::default(),
+            raw_output_stem: None,
+        };
+
+        inject_cockpit_worker_fault(CockpitWorkerFaultStage::AfterExternalStartBeforeReadyEvidence);
+        let error = manager
+            .try_run_herdr_tui_worker_job(
+                &PiCommandSpec {
+                    bin: "/bin/true".to_string(),
+                    args: Vec::new(),
+                },
+                &job,
+                CancellationToken::new(),
+                None,
+                &context,
+                &run,
+                CockpitMode::Herdr,
+                &output_path,
+            )
+            .expect_err("post-start fault must interrupt the manager before ready evidence");
+        match error {
+            super::CockpitWorkerJobError::Worker(error) => assert!(
+                error
+                    .to_string()
+                    .contains("injected crash after external Herdr start")
+            ),
+            super::CockpitWorkerJobError::Fallback(message) => {
+                panic!("worker started, so fallback is forbidden: {message}")
+            }
+        }
+        let before: Value = artifact::read_json(&herdr_state_path)?;
+        assert_eq!(before["starts"], 1);
+        assert_eq!(
+            before["agents"].as_object().map(|agents| agents.len()),
+            Some(1)
+        );
+        let intent = manager
+            .unresolved_cockpit_worker_start(&run.id, "slice-001")?
+            .expect("start intent must survive the simulated crash");
+        drop(manager);
+
+        let reopened = StateStore::open(paths.db_file())?;
+        let restarted = Manager::new(paths, reopened);
+        assert!(!restarted.try_reconcile_cockpit_worker_start(&run, &intent)?);
+        assert!(
+            restarted
+                .unresolved_cockpit_worker_start(&run.id, "slice-001")?
+                .is_some(),
+            "closing or losing a Herdr pane cannot prove the Pi process terminal"
+        );
+        let after: Value = artifact::read_json(&herdr_state_path)?;
+        assert_eq!(
+            after["starts"], 1,
+            "recovery must not start a second worker"
+        );
+        assert!(after["agents"].as_object().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn authoritative_cockpit_result_replays_original_ledger_without_another_worker() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let base_sha = gitutil::head_sha(repo.path())?;
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().join("khazad-home"),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let run = test_run("kd-result-replay", repo.path(), "slice-001")?;
+        state.insert_run(&run)?;
+        let worker_worktree = paths
+            .repo_worktree_dir(&run.repo_id, &run.id)
+            .join("slice-001-attempt-1");
+        let ledger = state.allocate_worker_attempt(
+            &run.id,
+            "slice-001",
+            1,
+            1,
+            0,
+            0,
+            "slice-worker",
+            &worker_worktree,
+        )?;
+        gitutil::worktree_add(repo.path(), &worker_worktree, &ledger.branch, &base_sha)?;
+        fs::write(worker_worktree.join("slice-001.txt"), "implemented\n")?;
+        gitutil::run(&worker_worktree, &["add", "slice-001.txt"])?;
+        gitutil::run(
+            &worker_worktree,
+            &["commit", "-m", "implement recovered slice"],
+        )?;
+        let worker_sha = gitutil::head_sha(&worker_worktree)?;
+        state.mark_worker_attempt_launched(ledger.launch_id)?;
+        state.upsert_slice_run(&SliceRun {
+            run_id: run.id.clone(),
+            slice_id: "slice-001".to_string(),
+            status: SliceStatus::Running,
+            branch: ledger.branch.clone(),
+            commit_sha: String::new(),
+            attempts: 1,
+            last_error: String::new(),
+        })?;
+
+        let manager = Manager::new(paths.clone(), state.clone());
+        let fixture = tempfile::tempdir()?;
+        let (herdr_bin, herdr_state_path) =
+            fake_reconciliation_herdr(&fixture, &format!("Khazad-Doom {}", run.id))?;
+        let _cockpit_guard = TestDefaultCockpitGuard::install(herdr_bin);
+        let config = WorkflowConfig::default();
+        let context = WorkerAttemptContext::new(
+            &run.id,
+            "worker",
+            "slice-001",
+            1,
+            Some(ledger.launch_id),
+            Some(&ledger.output_stem),
+            &config,
+            true,
+        );
+        let store = ArtifactStore::new(repo.path());
+        let output_path = store.output_path(&run.id, &format!("{}.json", ledger.output_stem));
+        let job = Job {
+            kind: "worker".to_string(),
+            prompt: "test".to_string(),
+            cwd: worker_worktree.clone(),
+            json_schema: crate::workflow::schema::WORKER_RESULT_SCHEMA.to_string(),
+            env: BTreeMap::new(),
+            termination_grace_seconds: 1,
+            runtime: RuntimeConfig::default(),
+            raw_output_stem: None,
+        };
+        inject_cockpit_worker_fault(CockpitWorkerFaultStage::AfterExternalStartBeforeReadyEvidence);
+        manager
+            .try_run_herdr_tui_worker_job(
+                &PiCommandSpec {
+                    bin: "/bin/true".to_string(),
+                    args: Vec::new(),
+                },
+                &job,
+                CancellationToken::new(),
+                None,
+                &context,
+                &run,
+                CockpitMode::Herdr,
+                &output_path,
+            )
+            .expect_err("fault must leave a durable unresolved resource");
+        let herdr_before_replay: Value = artifact::read_json(&herdr_state_path)?;
+        let closes_before_replay = herdr_before_replay["closes"].clone();
+        let bound_ledger = state
+            .list_worker_attempt_ledger(&run.id, "slice-001")?
+            .into_iter()
+            .next()
+            .expect("worker ledger");
+        assert_eq!(bound_ledger.launch_id, ledger.launch_id);
+        assert_eq!(bound_ledger.result_contract_schema_version, 2);
+        let artifacts = store.pi_tui_worker_artifacts_for_output_path(&output_path)?;
+        artifact::write_json(
+            &artifacts.result_path,
+            &json!({
+                "source": crate::agent::KHAZAD_WORKER_RESULT_SOURCE_V2,
+                "schema_version": 2,
+                "result_contract_sha256": bound_ledger.result_contract_sha256,
+                "result": {
+                    "status": "complete",
+                    "summary": "authoritative result survived manager failure",
+                    "commit_sha": worker_sha,
+                    "changed_files": ["slice-001.txt"],
+                    "acceptance_status": [{
+                        "criterion": "done",
+                        "status": "satisfied",
+                        "evidence": "slice-001.txt contains the implementation"
+                    }]
+                }
+            }),
+        )?;
+        manager.record_cockpit_resource_terminal(
+            &run,
+            &context,
+            "cockpit_worker_result_consumed",
+            "validated_tui_result_artifact",
+        )?;
+        assert!(
+            manager
+                .unresolved_cockpit_worker_start(&run.id, "slice-001")?
+                .is_none(),
+            "consumption closes presentation lifecycle but not ledger-bound replay authority"
+        );
+        let prior_economics = RunEconomicsRecorder::new("targeted", false, 3, 2, 1, 1, 3)
+            .with_durable_store(state.clone(), run.id.clone())?;
+        prior_economics.record_agent_call(super::agent_call(
+            "slice_worker",
+            "slice-001",
+            1,
+            "slice-worker",
+            "fake",
+            &RunnerMetadata::default(),
+            "succeeded",
+            Duration::from_millis(1),
+            Duration::ZERO,
+            Some(&Usage {
+                input_tokens: 11,
+                output_tokens: 7,
+            }),
+            "",
+        ))?;
+        state.reconcile_unlaunched_worker_attempts(
+            &run.id,
+            "simulate daemon restart after external worker start",
+        )?;
+        gitutil::worktree_remove(repo.path(), &worker_worktree)?;
+        drop(manager);
+        drop(state);
+
+        let reopened = StateStore::open(paths.db_file())?;
+        let restarted = Manager::new(paths.clone(), reopened.clone());
+        let runner = Arc::new(CountingFakeRunner::default());
+        let previous_economics = reopened
+            .load_run_economics(&run.id)?
+            .expect("pre-crash economics");
+        let economics = RunEconomicsRecorder::new("targeted", false, 3, 2, 1, 1, 3)
+            .with_previous_snapshot(previous_economics)
+            .with_durable_store(reopened.clone(), run.id.clone())?;
+        let execution = WorkerExecutionContext {
+            run: run.clone(),
+            execution_epoch: 1,
+            root_worktree: repo.path().to_path_buf(),
+            slice_base_sha: base_sha,
+            dependency_summary: BTreeMap::new(),
+            cancel: CancellationToken::new(),
+            runner: runner.clone(),
+            config,
+            cockpit_mode: CockpitMode::Herdr,
+            economics: economics.clone(),
+            verification_cache: VerificationCommandCache::default(),
+            native_pi_tui_worker: true,
+        };
+        let outcome = restarted.run_slice_worker(&slice("slice-001"), &execution)?;
+        assert_eq!(outcome.launch_id, ledger.launch_id);
+        assert_eq!(outcome.attempts, 1);
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+        let recovered_ledger = reopened.list_worker_attempt_ledger(&run.id, "slice-001")?;
+        assert_eq!(recovered_ledger.len(), 1);
+        assert_eq!(recovered_ledger[0].state, "succeeded");
+        let durable_economics = reopened
+            .load_run_economics(&run.id)?
+            .expect("durable economics");
+        assert_eq!(durable_economics.agent_call_count, 1);
+        assert_eq!(durable_economics.agent_calls[0].input_tokens, 11);
+        assert_eq!(durable_economics.agent_calls[0].output_tokens, 7);
+        let resources = reopened.list_cockpit_worker_resources(&run.id)?;
+        assert_eq!(resources.len(), 1, "retained pane remains bounded history");
+        assert_eq!(
+            resources[0].terminal_state,
+            "cockpit_worker_result_consumed"
+        );
+        let herdr_state: Value = artifact::read_json(&herdr_state_path)?;
+        assert_eq!(herdr_state["starts"], 1);
+        assert_eq!(herdr_state["closes"], closes_before_replay);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_wrapper_stdout_is_reconstructed_before_any_replacement_worker() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let base_sha = gitutil::head_sha(repo.path())?;
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().join("khazad-home"),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let run = test_run("kd-wrapper-result-replay", repo.path(), "slice-001")?;
+        state.insert_run(&run)?;
+        let store = ArtifactStore::new(repo.path());
+        store.write_slice(&slice("slice-001"), true)?;
+        let worker_worktree = paths
+            .repo_worktree_dir(&run.repo_id, &run.id)
+            .join("slice-001-attempt-1");
+        let ledger = state.allocate_worker_attempt(
+            &run.id,
+            "slice-001",
+            1,
+            1,
+            0,
+            0,
+            "slice-worker",
+            &worker_worktree,
+        )?;
+        gitutil::worktree_add(repo.path(), &worker_worktree, &ledger.branch, &base_sha)?;
+        fs::write(worker_worktree.join("slice-001.txt"), "implemented\n")?;
+        gitutil::run(&worker_worktree, &["add", "slice-001.txt"])?;
+        gitutil::run(
+            &worker_worktree,
+            &["commit", "-m", "implement wrapper-recovered slice"],
+        )?;
+        let worker_sha = gitutil::head_sha(&worker_worktree)?;
+        state.mark_worker_attempt_launched(ledger.launch_id)?;
+        let launch_schema = format!("{}\n", crate::workflow::schema::WORKER_RESULT_SCHEMA);
+        let contract_sha256 = format!("{:x}", Sha256::digest(launch_schema.as_bytes()));
+        state.bind_worker_result_contract(
+            &run.id,
+            ledger.launch_id,
+            "khazad_owned_wrapper_artifacts",
+            1,
+            &contract_sha256,
+        )?;
+        state.upsert_slice_run(&SliceRun {
+            run_id: run.id.clone(),
+            slice_id: "slice-001".to_string(),
+            status: SliceStatus::Running,
+            branch: ledger.branch.clone(),
+            commit_sha: String::new(),
+            attempts: 1,
+            last_error: String::new(),
+        })?;
+        let output_path = store.output_path(&run.id, &format!("{}.json", ledger.output_stem));
+        let artifacts = store.pi_wrapper_artifacts_for_output_path(&output_path)?;
+        fs::create_dir_all(artifacts.stdout_path.parent().unwrap())?;
+        fs::write(&artifacts.result_schema_path, &launch_schema)?;
+        let worker_output = json!({
+            "status": "complete",
+            "summary": "wrapper output survived before result projection",
+            "commit_sha": worker_sha,
+            "changed_files": ["slice-001.txt"],
+            "acceptance_status": [{
+                "criterion": "done",
+                "status": "satisfied",
+                "evidence": "slice-001.txt contains the implementation"
+            }],
+            "findings": [{
+                "id": "needs-slice-001-followup",
+                "severity": "warning",
+                "action": "ask-user",
+                "description": "Create slice-001-followup"
+            }],
+            "finding_dispositions": [{
+                "finding_id": "needs-slice-001-followup",
+                "disposition": "proposed",
+                "rationale": "Create the bounded follow-up slice"
+            }],
+            "candidate_followup_slices": [followup_draft("slice-001-followup")]
+        })
+        .to_string();
+        fs::write(
+            &artifacts.stdout_path,
+            format!(
+                "{}\n",
+                json!({
+                    "type": "agent_end",
+                    "messages": [{
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": worker_output}]
+                    }]
+                })
+            ),
+        )?;
+        fs::write(&artifacts.stderr_path, "")?;
+        artifact::write_json(
+            &artifacts.status_path,
+            &json!({"state": "finished", "pid": 123, "exit_code": 0}),
+        )?;
+        artifact::write_json(&artifacts.exit_path, &json!({"exit_code": 0}))?;
+        let manager = Manager::new(paths.clone(), state.clone());
+        let context = WorkerAttemptContext::new(
+            &run.id,
+            "worker",
+            "slice-001",
+            1,
+            Some(ledger.launch_id),
+            Some(&ledger.output_stem),
+            &WorkflowConfig::default(),
+            false,
+        );
+        manager.record_cockpit_worker_start_intent(
+            &run,
+            &context,
+            CockpitMode::Herdr,
+            CockpitWorkerStartResource {
+                source_of_truth: "kd_artifact_files",
+                kind: "wrapper_status_path",
+                identity: &artifacts.status_path.to_string_lossy(),
+                result_path: &artifacts.result_path,
+            },
+        )?;
+        state.reconcile_unlaunched_worker_attempts(
+            &run.id,
+            "simulate daemon crash after wrapper exit before result projection",
+        )?;
+        gitutil::worktree_remove(repo.path(), &worker_worktree)?;
+        drop(manager);
+        drop(state);
+
+        let reopened = StateStore::open(paths.db_file())?;
+        let restarted = Manager::new(paths, reopened.clone());
+        let runner = Arc::new(CountingFakeRunner::default());
+        let economics = RunEconomicsRecorder::new("targeted", false, 3, 2, 1, 1, 3)
+            .with_durable_store(reopened.clone(), run.id.clone())?;
+        let execution = WorkerExecutionContext {
+            run: run.clone(),
+            execution_epoch: 1,
+            root_worktree: repo.path().to_path_buf(),
+            slice_base_sha: base_sha,
+            dependency_summary: BTreeMap::new(),
+            cancel: CancellationToken::new(),
+            runner: runner.clone(),
+            config: WorkflowConfig::default(),
+            cockpit_mode: CockpitMode::Herdr,
+            economics,
+            verification_cache: VerificationCommandCache::default(),
+            native_pi_tui_worker: false,
+        };
+        let outcome = restarted.run_slice_worker(&slice("slice-001"), &execution)?;
+        assert_eq!(outcome.launch_id, ledger.launch_id);
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+        assert!(artifacts.result_path.exists());
+        let current_contract_sha256 = format!(
+            "{:x}",
+            Sha256::digest(crate::workflow::schema::WORKER_RESULT_SCHEMA.as_bytes())
+        );
+        assert_ne!(contract_sha256, current_contract_sha256);
+        let recovered_result: serde_json::Value = artifact::read_json(&artifacts.result_path)?;
+        assert_eq!(recovered_result["result_contract_sha256"], contract_sha256);
+        let recovered_ledger = reopened.list_worker_attempt_ledger(&run.id, "slice-001")?;
+        assert_eq!(recovered_ledger.len(), 1);
+        assert_eq!(recovered_ledger[0].state, "succeeded");
+        assert_eq!(
+            reopened.list_cockpit_worker_resources(&run.id)?[0].terminal_state,
+            "cockpit_worker_result_consumed"
+        );
+        let proposals = reopened.list_replan_proposals(&run.id)?;
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(
+            proposals[0].id,
+            format!("rp-worker-{}-candidate-000", ledger.launch_id)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_launched_wrapper_with_absent_process_group_resolves_without_relaunch() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().join("khazad-home"),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let run = test_run("kd-wrapper-process-absent", repo.path(), "slice-001")?;
+        state.insert_run(&run)?;
+        let manager = Manager::new(paths, state.clone());
+        let context = WorkerAttemptContext::new(
+            &run.id,
+            "worker",
+            "slice-001",
+            1,
+            Some(81),
+            Some("slice-001.worker.launch-81"),
+            &WorkflowConfig::default(),
+            false,
+        );
+        let status_path = repo.path().join("wrapper-status.json");
+        let result_path = repo.path().join("wrapper-result.json");
+        artifact::write_json(
+            &status_path,
+            &json!({"state": "launched", "pid": 2_000_000_000_u32}),
+        )?;
+        manager.record_cockpit_worker_start_intent(
+            &run,
+            &context,
+            CockpitMode::Herdr,
+            CockpitWorkerStartResource {
+                source_of_truth: "kd_artifact_files",
+                kind: "wrapper_status_path",
+                identity: &status_path.to_string_lossy(),
+                result_path: &result_path,
+            },
+        )?;
+        thread::sleep(super::WRAPPER_TERMINAL_STATUS_GRACE + Duration::from_millis(50));
+        let intent = manager
+            .unresolved_cockpit_worker_start(&run.id, "slice-001")?
+            .expect("durable wrapper intent");
+        assert!(manager.try_reconcile_cockpit_worker_start(&run, &intent)?);
+        let resource = &state.list_cockpit_worker_resources(&run.id)?[0];
+        assert_eq!(resource.terminal_state, "cockpit_worker_terminal_observed");
+        assert_eq!(resource.start_outcome, "StartIntent");
+        Ok(())
+    }
+
+    #[test]
+    fn cockpit_start_intent_blocks_duplicate_launch_until_authoritative_resolution() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().to_path_buf(),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let run = test_run("kd-cockpit-start-intent", repo.path(), "slice-001")?;
+        state.insert_run(&run)?;
+        let manager = Manager::new(paths.clone(), state.clone());
+        let context = WorkerAttemptContext::new(
+            &run.id,
+            "worker",
+            "slice-001",
+            1,
+            Some(61),
+            Some("slice-001.launch-61"),
+            &WorkflowConfig::default(),
+            true,
+        );
+        manager.record_cockpit_worker_start_intent(
+            &run,
+            &context,
+            CockpitMode::Herdr,
+            CockpitWorkerStartResource {
+                source_of_truth: "kd_tui_result_artifact",
+                kind: "herdr_agent_name",
+                identity: "kd-cockpit-start-intent-slice-001-61",
+                result_path: Path::new("/tmp/nonexistent-result"),
+            },
+        )?;
+        drop(manager);
+        drop(state);
+
+        // The durable projection, unlike the old 10,000-event tail scan, must
+        // preserve an unresolved resource identity across arbitrarily noisy runs.
+        let mut connection = rusqlite::Connection::open(paths.db_file())?;
+        let transaction = connection.transaction()?;
+        for index in 0..10_050 {
+            transaction.execute(
+                "INSERT INTO events (run_id, type, payload_json, created_at) VALUES (?1, 'progress', ?2, ?3)",
+                rusqlite::params![
+                    &run.id,
+                    json!({"noise": index}).to_string(),
+                    Utc::now().to_rfc3339(),
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        drop(connection);
+
+        let reopened = StateStore::open(paths.db_file())?;
+        let manager = Manager::new(paths, reopened.clone());
+        let unresolved = manager
+            .unresolved_cockpit_worker_start(&run.id, "slice-001")?
+            .expect("durable start intent must survive restart");
+        assert_eq!(unresolved.launch_identity, 61);
+        reopened.record_workflow_event(
+            &run.id,
+            &workflow_events::CockpitWorkerReadyPayload {
+                slice_id: "slice-001".to_string(),
+                launch_id: Some(61),
+                launch_identity: 61,
+                pane_id: "pane-61".to_string(),
+                worker_slot_name: "worker-1".to_string(),
+                launch_outcome: "StartPending".to_string(),
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            manager
+                .unresolved_cockpit_worker_start(&run.id, "slice-001")?
+                .is_some(),
+            "pane allocation does not prove that Pi started"
+        );
+        reopened.record_workflow_event(
+            &run.id,
+            &workflow_events::CockpitWorkerReadyPayload {
+                slice_id: "slice-001".to_string(),
+                launch_id: Some(61),
+                launch_identity: 61,
+                pane_id: "pane-61".to_string(),
+                worker_slot_name: "worker-1".to_string(),
+                launch_outcome: "Started".to_string(),
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            manager
+                .unresolved_cockpit_worker_start(&run.id, "slice-001")?
+                .is_some(),
+            "Started proves launch, not terminal lifecycle completion"
+        );
+        reopened.record_workflow_event(
+            &run.id,
+            &workflow_events::WorkerAttemptFinishedPayload {
+                launch_id: 61,
+                slice_id: "slice-001".to_string(),
+                state: "failed".to_string(),
+                failure_cause: "malformed result artifact".to_string(),
+            },
+        )?;
+        assert!(
+            manager
+                .unresolved_cockpit_worker_start(&run.id, "slice-001")?
+                .is_some(),
+            "daemon attempt failure cannot prove an external Pi process terminal"
+        );
+        reopened.record_workflow_event(
+            &run.id,
+            &workflow_events::RunIncidentPayload::warning(
+                "cockpit_worker_terminal_observed",
+                "test observed the external worker terminal state",
+            )
+            .with_extra("slice_id", "slice-001")
+            .with_extra("launch_id", 61)
+            .with_extra("launch_identity", 61),
+        )?;
+        assert!(
+            manager
+                .unresolved_cockpit_worker_start(&run.id, "slice-001")?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn wrapper_collection_error_keeps_live_process_ownership_unresolved() -> Result<()> {
+        let mut child = std::process::Command::new("setsid")
+            .args(["sh", "-c", "sleep 30"])
+            .spawn()?;
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !crate::workflow::shell::supervised_process_group_exists(pid)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(crate::workflow::shell::supervised_process_group_exists(pid));
+        let collection_error: Result<()> = Err(anyhow!("injected stdout read failure"));
+        assert_eq!(
+            wrapper_collection_terminal_source(&collection_error, pid),
+            None
+        );
+        crate::workflow::shell::terminate_remaining_process_group(pid, Duration::from_millis(100));
+        let _ = child.wait();
+        assert_eq!(
+            wrapper_collection_terminal_source(&collection_error, pid),
+            Some("wrapper_process_group_absent_after_collection")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cockpit_launch_certainty_outcomes_survive_manager_restart() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().to_path_buf(),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let run = test_run("kd-cockpit-certainty", repo.path(), "slice-001")?;
+        state.insert_run(&run)?;
+        let manager = Manager::new(paths.clone(), state.clone());
+        let context = WorkerAttemptContext::new(
+            &run.id,
+            "worker",
+            "slice-001",
+            2,
+            Some(56),
+            Some("slice-001.launch-56"),
+            &WorkflowConfig::default(),
+            true,
+        );
+
+        let fallback_result_path = repo.path().join("fallback-result.json");
+        manager.record_cockpit_worker_start_intent(
+            &run,
+            &context,
+            CockpitMode::Herdr,
+            CockpitWorkerStartResource {
+                source_of_truth: "khazad_owned_wrapper_artifacts",
+                kind: "wrapper_status_path",
+                identity: "/tmp/never-started-status.json",
+                result_path: &fallback_result_path,
+            },
+        )?;
+        manager.record_cockpit_resource_terminal(
+            &run,
+            &context,
+            "cockpit_worker_terminal_observed",
+            "definitely_not_started",
+        )?;
+        manager.record_cockpit_worker_fallback(
+            &run,
+            &context,
+            CockpitMode::Herdr,
+            "bounded cockpit history is full",
+        )?;
+        manager.record_cockpit_start_unknown(
+            &run,
+            &context,
+            CockpitMode::Herdr,
+            "Herdr did not return a definitive agent-start response",
+            "kd_tui_result_artifact",
+        )?;
+        let tui_context = WorkerAttemptContext::new(
+            &run.id,
+            "worker",
+            "slice-001",
+            3,
+            Some(57),
+            Some("slice-001.launch-57"),
+            &WorkflowConfig::default(),
+            true,
+        );
+        let tui_result_path = repo.path().join("fallback-tui-result.json");
+        manager.record_cockpit_worker_start_intent(
+            &run,
+            &tui_context,
+            CockpitMode::Herdr,
+            CockpitWorkerStartResource {
+                source_of_truth: "kd_tui_result_artifact",
+                kind: "herdr_agent_name",
+                identity: "kd-fallback-never-started",
+                result_path: &tui_result_path,
+            },
+        )?;
+        manager.record_cockpit_resource_terminal(
+            &run,
+            &tui_context,
+            "cockpit_worker_terminal_observed",
+            "definitely_not_started",
+        )?;
+        manager.record_cockpit_worker_fallback(
+            &run,
+            &tui_context,
+            CockpitMode::Herdr,
+            "TUI placement definitely failed before agent start",
+        )?;
+        drop(manager);
+        drop(state);
+
+        let reopened = StateStore::open(paths.db_file())?;
+        let events = reopened.get_events(&run.id, 20)?;
+        let not_started = events
+            .iter()
+            .find(|event| event.payload["kind"] == "cockpit_worker_fallback")
+            .expect("NotStarted outcome persisted");
+        assert_eq!(not_started.payload["launch_outcome"], "NotStarted");
+        assert_eq!(not_started.payload["fallback"], "direct");
+        assert_eq!(not_started.payload["launch_id"], 56);
+        let unknown = events
+            .iter()
+            .find(|event| event.payload["kind"] == "cockpit_worker_start_unknown")
+            .expect("StartUnknown outcome persisted");
+        assert_eq!(unknown.payload["launch_outcome"], "StartUnknown");
+        assert_eq!(unknown.payload["fallback_refused"], true);
+        assert_eq!(unknown.payload["launch_id"], 56);
+        let definitely_not_started = events
+            .iter()
+            .filter(|event| {
+                event.payload["kind"] == "cockpit_worker_terminal_observed"
+                    && event.payload["source_of_truth"] == "definitely_not_started"
+            })
+            .count();
+        assert_eq!(definitely_not_started, 2);
+        let resources = reopened.list_cockpit_worker_resources(&run.id)?;
+        assert!(
+            resources
+                .iter()
+                .all(|resource| !resource.terminal_state.is_empty()),
+            "definitely-not-started fallback must release durable cockpit ownership"
+        );
+        assert_eq!(resources.len(), 2);
+        assert!(
+            resources
+                .iter()
+                .all(|resource| resource.terminal_state == "cockpit_worker_fallback")
+        );
+        Ok(())
     }
 
     fn sqlite_row_count(path: &Path) -> Result<u64> {
@@ -10331,10 +14040,11 @@ mod tests {
         let state = StateStore::open(paths.db_file())?;
         let run = test_run("run-runtime-economics-status", repo.path(), "slice-001")?;
         state.insert_run(&run)?;
-        let economics = RunEconomicsRecorder::new("auto", true, 2, 1);
+        let economics =
+            RunEconomicsRecorder::new("auto", true, 2, 2, 1, 1, MAX_VERIFICATION_RESUME_ATTEMPTS);
         let guard =
             EconomicsStatusSnapshotGuard::new(state.clone(), run.id.clone(), economics.clone())?;
-        economics.record_runtime_observation(1_002, 100_000, 8, 4);
+        economics.record_runtime_observation(1_002, 100_000, 8, 4)?;
         drop(guard);
 
         let snapshot = state
@@ -10614,7 +14324,8 @@ mod tests {
             },
             false,
         );
-        let economics = RunEconomicsRecorder::new("test", true, 1, 0);
+        let economics =
+            RunEconomicsRecorder::new("test", true, 1, 2, 1, 0, MAX_VERIFICATION_RESUME_ATTEMPTS);
         manager.run_recorded_agent_job(
             Arc::new(OperatorPauseRunner { fail: false }),
             Job {
@@ -10917,10 +14628,12 @@ mod tests {
             ..WorkerResult::default()
         };
 
+        let mut replayed_result = result.clone();
         assert!(manager.create_worker_candidate_followup_slice_proposals(
             &run,
             &parent,
             1,
+            7,
             &output_path,
             &mut result,
         )?);
@@ -10951,11 +14664,43 @@ mod tests {
             &run,
             &parent,
             1,
+            7,
             &output_path,
             &mut result,
         )?;
+        manager.create_worker_candidate_followup_slice_proposals(
+            &run,
+            &parent,
+            1,
+            7,
+            &output_path,
+            &mut replayed_result,
+        )?;
+        manager.create_worker_finding_replan_proposals(
+            &run,
+            &parent,
+            1,
+            7,
+            &output_path,
+            &mut replayed_result,
+        )?;
+        assert_eq!(
+            replayed_result.finding_dispositions[0].replan_proposal_id,
+            result.finding_dispositions[0].replan_proposal_id
+        );
         let pending = state.pending_replan_proposals(&run.id)?;
         assert_eq!(pending.len(), 1);
+        assert_eq!(
+            state
+                .get_events(&run.id, 100)?
+                .iter()
+                .filter(|event| {
+                    event.typ == workflow_events::CANDIDATE_FOLLOWUP_SLICE_REPLAN_PROPOSAL_CREATED
+                })
+                .count(),
+            1,
+            "replaying one launch must not duplicate its proposal evidence event"
+        );
         let proposal = &pending[0];
         assert_eq!(proposal.proposed_changes[0].kind, "add_followup_slice");
         assert_eq!(proposal.proposed_changes[0].target, "slice-001-followup");
@@ -11481,7 +15226,12 @@ mod tests {
         })?;
 
         let completed = wait_for_run(&state, &run.id)?;
-        assert_eq!(completed.status, RunStatus::Completed);
+        assert_eq!(
+            completed.status,
+            RunStatus::Completed,
+            "run failed: {}",
+            completed.error
+        );
         assert_eq!(state.pending_replan_proposals(&run.id)?.len(), 0);
         let slice_runs = state.get_slice_runs(&run.id)?;
         assert!(slice_runs.iter().any(|slice_run| {
@@ -15410,6 +19160,711 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snap_verification_preflight_blocks_before_manager_starts_worker() -> Result<()> {
+        if fs::metadata("/snap/bin/uv").is_err() {
+            return Ok(());
+        }
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let store = ArtifactStore::new(repo.path());
+        store.ensure_layout()?;
+        artifact::write_json(store.config_path(), &WorkflowConfig::default())?;
+        let mut test_slice = slice("slice-001");
+        test_slice.verify = vec!["/snap/bin/uv --version".to_string()];
+        test_slice.areas = vec!["slice-001.txt".to_string()];
+        artifact::write_json(store.slices_dir().join("slice-001.json"), &test_slice)?;
+        gitutil::run(repo.path(), &["add", ".gitignore", ".workflow"])?;
+        gitutil::run(repo.path(), &["commit", "-m", "add Snap preflight slice"])?;
+
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().to_path_buf(),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let runner = Arc::new(CountingFakeRunner::default());
+        let manager = Manager::with_runner(paths, state.clone(), runner.clone());
+        let run = manager.start_run(StartOptions {
+            repo_path: repo.path().to_path_buf(),
+            slice_ids: vec!["slice-001".to_string()],
+            all: false,
+            agent: "fake".to_string(),
+            pi_bin: String::new(),
+            pi_args: Vec::new(),
+            native_pi_tui_worker: false,
+            parallelism: 1,
+            allow_dirty: false,
+            origin_notification_target: String::new(),
+            mission_envelope: None,
+        })?;
+
+        let blocked = wait_for_run(&state, &run.id)?;
+        assert_eq!(blocked.status, RunStatus::Blocked);
+        assert!(blocked.error.contains("/snap/bin/uv"));
+        assert!(blocked.error.contains("mandatory no_new_privs"));
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+        let slice_run = state
+            .get_slice_runs(&run.id)?
+            .into_iter()
+            .find(|slice_run| slice_run.slice_id == "slice-001")
+            .unwrap();
+        assert_eq!(slice_run.status, SliceStatus::Blocked);
+        assert_eq!(slice_run.attempts, 0);
+        let ledger = state.list_worker_attempt_ledger(&run.id, "slice-001")?;
+        assert_eq!(
+            ledger.len(),
+            1,
+            "launch identity is durable before preflight"
+        );
+        let preflight_path = store.output_path(
+            &run.id,
+            &format!("{}.verification-preflight.json", ledger[0].output_stem),
+        );
+        assert!(preflight_path.is_file());
+        let events = state.get_events(&run.id, 500)?;
+        assert!(events.iter().any(|event| {
+            event.typ == workflow_events::RUN_INCIDENT
+                && event.payload["kind"] == "verification_environment_preflight_blocked"
+                && event.payload["failure_kind"] == "security_policy_incompatible"
+                && event.payload["implementation_budget_consumed"] == false
+                && event.payload["agent_call_started"] == false
+        }));
+        assert!(!events.iter().any(|event| event.typ == "slice_started"));
+
+        manager.resume_run(ResumeOptions {
+            run_id: run.id.clone(),
+            agent: "fake".to_string(),
+            pi_bin: String::new(),
+            pi_args: Vec::new(),
+            native_pi_tui_worker: false,
+            parallelism: 1,
+        })?;
+        let blocked_again = wait_for_run(&state, &run.id)?;
+        assert_eq!(
+            blocked_again.status,
+            RunStatus::Blocked,
+            "unexpected resumed preflight failure: {}",
+            blocked_again.error
+        );
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+        let resumed_ledger = state.list_worker_attempt_ledger(&run.id, "slice-001")?;
+        assert_eq!(resumed_ledger.len(), 1);
+        assert_eq!(resumed_ledger[0].launch_id, ledger[0].launch_id);
+        assert!(resumed_ledger[0].launched_at.is_none());
+        assert_eq!(
+            state
+                .get_slice_runs(&run.id)?
+                .into_iter()
+                .find(|slice_run| slice_run.slice_id == "slice-001")
+                .unwrap()
+                .attempts,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn operator_environment_fix_resumes_retained_candidate_without_worker_retry() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let store = ArtifactStore::new(repo.path());
+        store.ensure_layout()?;
+        let tool_directory = tempfile::tempdir()?;
+        let tool = tool_directory.path().join("local-tool");
+        artifact::write_json(store.config_path(), &WorkflowConfig::default())?;
+        let mut test_slice = slice("slice-001");
+        test_slice.verify = vec![format!(
+            "{} && test -f slice-001.txt",
+            tool.to_string_lossy()
+        )];
+        test_slice.areas = vec!["slice-001.txt".to_string()];
+        artifact::write_json(store.slices_dir().join("slice-001.json"), &test_slice)?;
+        gitutil::run(repo.path(), &["add", ".gitignore", ".workflow"])?;
+        gitutil::run(
+            repo.path(),
+            &["commit", "-m", "add verification-resume slice"],
+        )?;
+
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().to_path_buf(),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let runner = Arc::new(CountingFakeRunner::default());
+        let manager = Manager::with_runner(paths.clone(), state.clone(), runner.clone());
+        let run = manager.start_run(StartOptions {
+            repo_path: repo.path().to_path_buf(),
+            slice_ids: vec!["slice-001".to_string()],
+            all: false,
+            agent: "fake".to_string(),
+            pi_bin: String::new(),
+            pi_args: Vec::new(),
+            native_pi_tui_worker: false,
+            parallelism: 1,
+            allow_dirty: false,
+            origin_notification_target: String::new(),
+            mission_envelope: None,
+        })?;
+        let blocked = wait_for_run(&state, &run.id)?;
+        assert_eq!(blocked.status, RunStatus::Blocked);
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+        let blocked_slice = state
+            .get_slice_runs(&run.id)?
+            .into_iter()
+            .find(|slice_run| slice_run.slice_id == "slice-001")
+            .unwrap();
+        assert_eq!(blocked_slice.status, SliceStatus::Blocked);
+        assert_eq!(blocked_slice.attempts, 1);
+        assert!(!blocked_slice.commit_sha.is_empty());
+        let retained = state
+            .list_worker_attempt_ledger(&run.id, "slice-001")?
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(retained.branch, blocked_slice.branch);
+        let retained_check: CheckResult = artifact::read_json(
+            store.output_path(&run.id, &format!("{}.check.json", retained.output_stem)),
+        )?;
+        assert_eq!(retained_check.failure_kind, "tool_missing");
+        assert!(check_failure_needs_operator(&retained_check));
+        assert_eq!(retained_check.worker_head, blocked_slice.commit_sha);
+        let retained_result: WorkerResult = artifact::read_json(
+            store.output_path(&run.id, &format!("{}.json", retained.output_stem)),
+        )?;
+        assert_eq!(retained_result.status, "complete");
+
+        fs::write(&tool, "#!/bin/sh\nexit 0\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&tool)?.permissions();
+            permissions.set_mode(0o700);
+            fs::set_permissions(&tool, permissions)?;
+        }
+        manager.resume_run(ResumeOptions {
+            run_id: run.id.clone(),
+            agent: "fake".to_string(),
+            pi_bin: String::new(),
+            pi_args: Vec::new(),
+            native_pi_tui_worker: false,
+            parallelism: 1,
+        })?;
+        let completed = wait_for_run(&state, &run.id)?;
+        assert_eq!(
+            completed.status,
+            RunStatus::Completed,
+            "{}",
+            completed.error
+        );
+        assert_eq!(
+            runner.calls.load(Ordering::SeqCst),
+            1,
+            "verification-only resume must not launch another worker"
+        );
+        let completed_slice = state
+            .get_slice_runs(&run.id)?
+            .into_iter()
+            .find(|slice_run| slice_run.slice_id == "slice-001")
+            .unwrap();
+        assert_eq!(completed_slice.attempts, 1);
+        assert_eq!(
+            state
+                .list_worker_attempt_ledger(&run.id, "slice-001")?
+                .len(),
+            1,
+            "verification resume has a separate budget and is not a worker launch"
+        );
+        let events = state.get_events(&run.id, 500)?;
+        assert!(events.iter().any(|event| {
+            event.typ == workflow_events::RUN_INCIDENT
+                && event.payload["kind"] == "verification_resume_started"
+                && event.payload["implementation_budget_consumed"] == false
+                && event.payload["agent_call_started"] == false
+        }));
+        let summary: ImplementationSummary =
+            artifact::read_json(store.output_path(&run.id, "final-report.json"))?;
+        assert_eq!(
+            summary.economics.agent_call_count, 1,
+            "verification-only resume preserves cumulative worker economics"
+        );
+        assert_eq!(summary.economics.agent_calls.len(), 1);
+        assert_eq!(summary.economics.verification_resume_attempts, 1);
+        assert_eq!(
+            summary.economics.verification_resume_max_attempts,
+            MAX_VERIFICATION_RESUME_ATTEMPTS
+        );
+        let resume_worktree = paths
+            .repo_worktree_dir(&run.repo_id, &run.id)
+            .join("slice-001")
+            .join("verification-resume-1");
+        assert!(
+            !resume_worktree.exists(),
+            "verification-only worktree must be removed after success"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verification_resume_cancellation_is_worker_free_and_cleans_disposable_worktree() -> Result<()>
+    {
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let store = ArtifactStore::new(repo.path());
+        store.ensure_layout()?;
+        let tool_directory = tempfile::tempdir()?;
+        let tool = tool_directory.path().join("slow-local-tool");
+        artifact::write_json(store.config_path(), &WorkflowConfig::default())?;
+        let mut test_slice = slice("slice-001");
+        test_slice.verify = vec![tool.to_string_lossy().to_string()];
+        test_slice.areas = vec!["slice-001.txt".to_string()];
+        artifact::write_json(store.slices_dir().join("slice-001.json"), &test_slice)?;
+        gitutil::run(repo.path(), &["add", ".gitignore", ".workflow"])?;
+        gitutil::run(
+            repo.path(),
+            &["commit", "-m", "add cancellable resume slice"],
+        )?;
+
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().to_path_buf(),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let runner = Arc::new(CountingFakeRunner::default());
+        let manager = Manager::with_runner(paths.clone(), state.clone(), runner.clone());
+        let run = manager.start_run(StartOptions {
+            repo_path: repo.path().to_path_buf(),
+            slice_ids: vec!["slice-001".to_string()],
+            all: false,
+            agent: "fake".to_string(),
+            pi_bin: String::new(),
+            pi_args: Vec::new(),
+            native_pi_tui_worker: false,
+            parallelism: 1,
+            allow_dirty: false,
+            origin_notification_target: String::new(),
+            mission_envelope: None,
+        })?;
+        assert_eq!(wait_for_run(&state, &run.id)?.status, RunStatus::Blocked);
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+
+        fs::write(&tool, "#!/bin/sh\nsleep 30\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&tool)?.permissions();
+            permissions.set_mode(0o700);
+            fs::set_permissions(&tool, permissions)?;
+        }
+        manager.resume_run(ResumeOptions {
+            run_id: run.id.clone(),
+            agent: "fake".to_string(),
+            pi_bin: String::new(),
+            pi_args: Vec::new(),
+            native_pi_tui_worker: false,
+            parallelism: 1,
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let started = state.get_events(&run.id, 500)?.iter().any(|event| {
+                event.typ == workflow_events::RUN_INCIDENT
+                    && event.payload["kind"] == "verification_resume_started"
+            });
+            if started {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let current = state.get_run(&run.id)?;
+                let recent = state
+                    .get_events(&run.id, 20)?
+                    .into_iter()
+                    .map(|event| (event.typ, event.payload))
+                    .collect::<Vec<_>>();
+                panic!(
+                    "verification-only resume did not start; run={current:?}; recent={recent:?}"
+                );
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(manager.cancel_run(&run.id, "cancel verification resume")?);
+        let cancelled = wait_for_run(&state, &run.id)?;
+        assert_eq!(cancelled.status, RunStatus::Cancelled);
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state
+                .list_worker_attempt_ledger(&run.id, "slice-001")?
+                .len(),
+            1
+        );
+        let resume_worktree = paths
+            .repo_worktree_dir(&run.repo_id, &run.id)
+            .join("slice-001")
+            .join("verification-resume-1");
+        assert!(
+            !resume_worktree.exists(),
+            "cancelled verification resume worktree must be cleaned"
+        );
+        let cleanup_deadline = Instant::now() + Duration::from_secs(5);
+        while manager.active.contains(&run.id) && Instant::now() < cleanup_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !manager.active.contains(&run.id),
+            "cancelled run supervisor must finish terminal cleanup before test teardown"
+        );
+        let restarted_state = StateStore::open(paths.db_file())?;
+        assert_eq!(
+            restarted_state.get_run(&run.id)?.unwrap().status,
+            RunStatus::Cancelled,
+            "cancellation must remain durable across a state-store restart"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verification_resume_cleanup_failure_blocks_durably_and_recovers_after_restart() -> Result<()>
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let store = ArtifactStore::new(repo.path());
+        store.ensure_layout()?;
+        let tool_directory = tempfile::tempdir()?;
+        let tool = tool_directory.path().join("cleanup-fault-tool");
+        artifact::write_json(store.config_path(), &WorkflowConfig::default())?;
+        let mut test_slice = slice("slice-001");
+        test_slice.verify = vec![tool.to_string_lossy().to_string()];
+        test_slice.areas = vec!["slice-001.txt".to_string()];
+        artifact::write_json(store.slices_dir().join("slice-001.json"), &test_slice)?;
+        gitutil::run(repo.path(), &["add", ".gitignore", ".workflow"])?;
+        gitutil::run(
+            repo.path(),
+            &["commit", "-m", "add cleanup-fault resume slice"],
+        )?;
+
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().to_path_buf(),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let runner = Arc::new(CountingFakeRunner::default());
+        let manager = Manager::with_runner(paths.clone(), state.clone(), runner.clone());
+        let run = manager.start_run(StartOptions {
+            repo_path: repo.path().to_path_buf(),
+            slice_ids: vec!["slice-001".to_string()],
+            all: false,
+            agent: "fake".to_string(),
+            pi_bin: String::new(),
+            pi_args: Vec::new(),
+            native_pi_tui_worker: false,
+            parallelism: 1,
+            allow_dirty: false,
+            origin_notification_target: String::new(),
+            mission_envelope: None,
+        })?;
+        assert_eq!(wait_for_run(&state, &run.id)?.status, RunStatus::Blocked);
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+
+        fs::write(
+            &tool,
+            "#!/bin/sh\nset -eu\ncommon=$(git rev-parse --git-common-dir)\nchmod 500 \"$common/worktrees\"\n",
+        )?;
+        let mut permissions = fs::metadata(&tool)?.permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&tool, permissions)?;
+        manager.resume_run(ResumeOptions {
+            run_id: run.id.clone(),
+            agent: "fake".to_string(),
+            pi_bin: String::new(),
+            pi_args: Vec::new(),
+            native_pi_tui_worker: false,
+            parallelism: 1,
+        })?;
+        let blocked = wait_for_run(&state, &run.id)?;
+        let git_worktrees = repo.path().join(".git/worktrees");
+        if git_worktrees.exists() {
+            let mut permissions = fs::metadata(&git_worktrees)?.permissions();
+            permissions.set_mode(0o700);
+            fs::set_permissions(&git_worktrees, permissions)?;
+        }
+        assert_eq!(blocked.status, RunStatus::Blocked);
+        assert!(
+            blocked
+                .error
+                .contains("verification-only worktree cleanup failed")
+        );
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+        assert!(state.get_events(&run.id, 500)?.iter().any(|event| {
+            event.typ == workflow_events::RUN_INCIDENT
+                && event.payload["kind"] == "verification_resume_cleanup_failed"
+                && event.payload["implementation_budget_consumed"] == false
+                && event.payload["agent_call_started"] == false
+        }));
+        drop(manager);
+
+        let restarted_state = StateStore::open(paths.db_file())?;
+        assert_eq!(
+            restarted_state.get_run(&run.id)?.unwrap().status,
+            RunStatus::Blocked,
+            "cleanup failure must remain durable across restart"
+        );
+        fs::write(&tool, "#!/bin/sh\nexit 0\n")?;
+        let mut permissions = fs::metadata(&tool)?.permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&tool, permissions)?;
+        let restarted = Manager::with_runner(paths.clone(), state.clone(), runner.clone());
+        restarted.resume_run(ResumeOptions {
+            run_id: run.id.clone(),
+            agent: "fake".to_string(),
+            pi_bin: String::new(),
+            pi_args: Vec::new(),
+            native_pi_tui_worker: false,
+            parallelism: 1,
+        })?;
+        let completed = wait_for_run(&state, &run.id)?;
+        assert_eq!(
+            completed.status,
+            RunStatus::Completed,
+            "{}",
+            completed.error
+        );
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state
+                .get_events(&run.id, 1_000)?
+                .iter()
+                .filter(|event| {
+                    event.typ == workflow_events::RUN_INCIDENT
+                        && event.payload["kind"] == "verification_resume_started"
+                })
+                .count(),
+            2
+        );
+        for ordinal in 1..=2 {
+            let resume_worktree = paths
+                .repo_worktree_dir(&run.repo_id, &run.id)
+                .join("slice-001")
+                .join(format!("verification-resume-{ordinal}"));
+            assert!(!resume_worktree.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verification_resume_budget_is_durable_bounded_and_worker_free() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let store = ArtifactStore::new(repo.path());
+        store.ensure_layout()?;
+        let tool_directory = tempfile::tempdir()?;
+        let missing_tool = tool_directory.path().join("still-missing-tool");
+        artifact::write_json(store.config_path(), &WorkflowConfig::default())?;
+        let mut test_slice = slice("slice-001");
+        test_slice.verify = vec![format!(
+            "{} && test -f slice-001.txt",
+            missing_tool.to_string_lossy()
+        )];
+        test_slice.areas = vec!["slice-001.txt".to_string()];
+        artifact::write_json(store.slices_dir().join("slice-001.json"), &test_slice)?;
+        gitutil::run(repo.path(), &["add", ".gitignore", ".workflow"])?;
+        gitutil::run(repo.path(), &["commit", "-m", "add bounded resume slice"])?;
+
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().to_path_buf(),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let runner = Arc::new(CountingFakeRunner::default());
+        let run = {
+            let manager = Manager::with_runner(paths.clone(), state.clone(), runner.clone());
+            let run = manager.start_run(StartOptions {
+                repo_path: repo.path().to_path_buf(),
+                slice_ids: vec!["slice-001".to_string()],
+                all: false,
+                agent: "fake".to_string(),
+                pi_bin: String::new(),
+                pi_args: Vec::new(),
+                native_pi_tui_worker: false,
+                parallelism: 1,
+                allow_dirty: false,
+                origin_notification_target: String::new(),
+                mission_envelope: None,
+            })?;
+            assert_eq!(wait_for_run(&state, &run.id)?.status, RunStatus::Blocked);
+            run
+        };
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+        let candidate_branch = state
+            .get_slice_runs(&run.id)?
+            .into_iter()
+            .find(|slice_run| slice_run.slice_id == "slice-001")
+            .unwrap()
+            .branch;
+        let stale_resume = paths
+            .repo_worktree_dir(&run.repo_id, &run.id)
+            .join("slice-001")
+            .join("verification-resume-1");
+        fs::create_dir_all(stale_resume.parent().unwrap())?;
+        gitutil::worktree_add_existing(repo.path(), &stale_resume, &candidate_branch)?;
+        fs::write(stale_resume.join("stale-resume-marker"), "stale")?;
+
+        for ordinal in 1..=MAX_VERIFICATION_RESUME_ATTEMPTS {
+            let manager = Manager::with_runner(paths.clone(), state.clone(), runner.clone());
+            manager.resume_run(ResumeOptions {
+                run_id: run.id.clone(),
+                agent: "fake".to_string(),
+                pi_bin: String::new(),
+                pi_args: Vec::new(),
+                native_pi_tui_worker: false,
+                parallelism: 1,
+            })?;
+            let blocked = wait_for_run(&state, &run.id)?;
+            assert_eq!(blocked.status, RunStatus::Blocked);
+            assert!(blocked.error.contains("verification remains blocked"));
+            let resume_worktree = paths
+                .repo_worktree_dir(&run.repo_id, &run.id)
+                .join("slice-001")
+                .join(format!("verification-resume-{ordinal}"));
+            assert!(
+                !resume_worktree.exists(),
+                "blocked verification resume worktree must be cleaned"
+            );
+        }
+
+        let manager = Manager::with_runner(paths, state.clone(), runner.clone());
+        manager.resume_run(ResumeOptions {
+            run_id: run.id.clone(),
+            agent: "fake".to_string(),
+            pi_bin: String::new(),
+            pi_args: Vec::new(),
+            native_pi_tui_worker: false,
+            parallelism: 1,
+        })?;
+        let exhausted = wait_for_run(&state, &run.id)?;
+        assert_eq!(exhausted.status, RunStatus::Blocked);
+        assert!(
+            exhausted
+                .error
+                .contains("verification-only resume budget exhausted")
+        );
+        assert!(
+            exhausted
+                .error
+                .contains("implementation retry budget remains unchanged at 1/3")
+        );
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state
+                .list_worker_attempt_ledger(&run.id, "slice-001")?
+                .len(),
+            1
+        );
+        let slice_run = state
+            .get_slice_runs(&run.id)?
+            .into_iter()
+            .find(|slice_run| slice_run.slice_id == "slice-001")
+            .unwrap();
+        assert_eq!(slice_run.attempts, 1);
+        assert_eq!(
+            state
+                .get_events(&run.id, 1_000)?
+                .iter()
+                .filter(|event| {
+                    event.typ == workflow_events::RUN_INCIDENT
+                        && event.payload["kind"] == "verification_resume_started"
+                })
+                .count(),
+            MAX_VERIFICATION_RESUME_ATTEMPTS
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verification_resume_refuses_a_moved_retained_candidate_without_worker_call() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let store = ArtifactStore::new(repo.path());
+        store.ensure_layout()?;
+        let missing_tool = repo.path().join("missing-verification-tool");
+        artifact::write_json(store.config_path(), &WorkflowConfig::default())?;
+        let mut test_slice = slice("slice-001");
+        test_slice.verify = vec![missing_tool.to_string_lossy().to_string()];
+        test_slice.areas = vec!["slice-001.txt".to_string()];
+        artifact::write_json(store.slices_dir().join("slice-001.json"), &test_slice)?;
+        gitutil::run(repo.path(), &["add", ".gitignore", ".workflow"])?;
+        gitutil::run(repo.path(), &["commit", "-m", "add moved-candidate slice"])?;
+
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().to_path_buf(),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let runner = Arc::new(CountingFakeRunner::default());
+        let manager = Manager::with_runner(paths, state.clone(), runner.clone());
+        let run = manager.start_run(StartOptions {
+            repo_path: repo.path().to_path_buf(),
+            slice_ids: vec!["slice-001".to_string()],
+            all: false,
+            agent: "fake".to_string(),
+            pi_bin: String::new(),
+            pi_args: Vec::new(),
+            native_pi_tui_worker: false,
+            parallelism: 1,
+            allow_dirty: false,
+            origin_notification_target: String::new(),
+            mission_envelope: None,
+        })?;
+        assert_eq!(wait_for_run(&state, &run.id)?.status, RunStatus::Blocked);
+        let retained = state
+            .get_slice_runs(&run.id)?
+            .into_iter()
+            .find(|slice_run| slice_run.slice_id == "slice-001")
+            .unwrap();
+        gitutil::run(
+            repo.path(),
+            &[
+                "update-ref",
+                &format!("refs/heads/{}", retained.branch),
+                &run.base_sha,
+            ],
+        )?;
+
+        manager.resume_run(ResumeOptions {
+            run_id: run.id.clone(),
+            agent: "fake".to_string(),
+            pi_bin: String::new(),
+            pi_args: Vec::new(),
+            native_pi_tui_worker: false,
+            parallelism: 1,
+        })?;
+        let blocked = wait_for_run(&state, &run.id)?;
+        assert_eq!(blocked.status, RunStatus::Blocked);
+        assert!(blocked.error.contains("retained candidate"));
+        assert!(blocked.error.contains("moved from"));
+        assert!(blocked.error.contains("verification-only resume refused"));
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state
+                .list_worker_attempt_ledger(&run.id, "slice-001")?
+                .len(),
+            1
+        );
+        assert!(!state.get_events(&run.id, 500)?.iter().any(|event| {
+            event.typ == workflow_events::RUN_INCIDENT
+                && event.payload["kind"] == "verification_resume_started"
+        }));
+        Ok(())
+    }
+
     #[test]
     fn resume_removes_stale_integration_worktree_before_recreating() -> Result<()> {
         let repo = tempfile::tempdir()?;
@@ -15721,6 +20176,7 @@ mod tests {
                 cache_hit: false,
                 skip_reason: String::new(),
                 failure_kind,
+                executable: None,
                 output_total_bytes: 0,
                 output_retained_bytes: 0,
                 output_truncated: false,
@@ -16209,7 +20665,15 @@ mod tests {
             ..GateResult::default()
         };
         let config = WorkflowConfig::default();
-        let economics = RunEconomicsRecorder::new("auto", true, 1, DEFAULT_REPAIR_ATTEMPTS);
+        let economics = RunEconomicsRecorder::new(
+            "auto",
+            true,
+            1,
+            DEFAULT_WORKER_ENVELOPE_RETRY_ATTEMPTS,
+            DEFAULT_SLICE_REPAIR_ATTEMPTS,
+            DEFAULT_REPAIR_ATTEMPTS,
+            MAX_VERIFICATION_RESUME_ATTEMPTS,
+        );
         let cache = VerificationCommandCache::default();
         let cancel = CancellationToken::new();
 
@@ -16237,6 +20701,299 @@ mod tests {
         assert_eq!(launches.len(), 1);
         assert_eq!(launches[0].launch_id, retained.launch_id);
         assert_eq!(launches[0].repair_ordinal, DEFAULT_REPAIR_ATTEMPTS);
+        Ok(())
+    }
+
+    #[test]
+    fn published_integration_repair_result_replays_original_launch_after_restart() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let artifacts = ArtifactStore::new(repo.path());
+        artifacts.ensure_layout()?;
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().join("khazad-home"),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let run = test_run("run-recover-integration-repair", repo.path(), "slice-001")?;
+        state.insert_run(&run)?;
+        gitutil::run(
+            repo.path(),
+            &["branch", &run.integration_branch, &run.base_sha],
+        )?;
+        let integration_worktree = home.path().join("integration");
+        gitutil::worktree_add_existing(
+            repo.path(),
+            &integration_worktree,
+            &run.integration_branch,
+        )?;
+        let ledger = state.allocate_run_worker_attempt(
+            &run.id,
+            INTEGRATION_REPAIR_SCOPE_ID,
+            1,
+            0,
+            1,
+            0,
+            "integration-repair",
+            &home.path().join("workers"),
+        )?;
+        gitutil::worktree_add(repo.path(), &ledger.worktree, &ledger.branch, &run.base_sha)?;
+        fs::write(
+            Path::new(&ledger.worktree).join("integration-recovered.txt"),
+            "fixed after restart\n",
+        )?;
+        gitutil::commit_all(&ledger.worktree, "recovered integration repair")?;
+        let repair_head = gitutil::head_sha(&ledger.worktree)?;
+        let schema_sha256 = format!(
+            "{:x}",
+            Sha256::digest(super::REPAIR_RESULT_SCHEMA.as_bytes())
+        );
+        state.bind_worker_result_contract(
+            &run.id,
+            ledger.launch_id,
+            "khazad_owned_wrapper_artifacts",
+            1,
+            &schema_sha256,
+        )?;
+        state.mark_worker_attempt_launched(ledger.launch_id)?;
+        let output_path = artifacts.output_path(&run.id, &format!("{}.json", ledger.output_stem));
+        let wrapper_artifacts = artifacts.pi_wrapper_artifacts_for_output_path(&output_path)?;
+        artifact::write_json(
+            &wrapper_artifacts.result_path,
+            &json!({
+                "source": "khazad_owned_wrapper_artifacts",
+                "result_contract_sha256": schema_sha256,
+                "output": {
+                    "status": "fixed",
+                    "summary": "published repair result survived daemon restart",
+                    "commit_sha": repair_head,
+                    "changed_files": ["integration-recovered.txt"]
+                },
+                "usage": {"input_tokens": 17, "output_tokens": 9}
+            }),
+        )?;
+        let manager = Manager::with_runner(
+            paths,
+            state.clone(),
+            Arc::new(CountingFakeRunner::default()),
+        );
+        let attempt_context = WorkerAttemptContext::new(
+            &run.id,
+            "integration_repair",
+            INTEGRATION_REPAIR_SCOPE_ID,
+            1,
+            Some(ledger.launch_id),
+            Some(&ledger.output_stem),
+            &WorkflowConfig::default(),
+            false,
+        );
+        manager.record_cockpit_worker_start_intent(
+            &run,
+            &attempt_context,
+            CockpitMode::Direct,
+            CockpitWorkerStartResource {
+                source_of_truth: "kd_direct_wrapper_artifacts",
+                kind: "wrapper_status_path",
+                identity: &wrapper_artifacts.status_path.to_string_lossy(),
+                result_path: &wrapper_artifacts.result_path,
+            },
+        )?;
+        manager.record_cockpit_resource_terminal(
+            &run,
+            &attempt_context,
+            "cockpit_worker_terminal_observed",
+            "wrapper_result_published",
+        )?;
+        state.reconcile_unlaunched_worker_attempts(
+            &run.id,
+            "simulate daemon restart after integration repair publication",
+        )?;
+
+        let runner = Arc::new(CountingFakeRunner::default());
+        let mut authorized_slice = slice("slice-001");
+        authorized_slice.areas = vec!["integration-recovered.txt".to_string()];
+        let slices = vec![authorized_slice];
+        let gate = GateResult {
+            status: "failed".to_string(),
+            summary: "gate requested repair".to_string(),
+            ..GateResult::default()
+        };
+        let config = WorkflowConfig::default();
+        let cache = VerificationCommandCache::default();
+        let cancel = CancellationToken::new();
+        let economics = RunEconomicsRecorder::new(
+            "auto",
+            true,
+            1,
+            DEFAULT_WORKER_ENVELOPE_RETRY_ATTEMPTS,
+            DEFAULT_SLICE_REPAIR_ATTEMPTS,
+            DEFAULT_REPAIR_ATTEMPTS,
+            MAX_VERIFICATION_RESUME_ATTEMPTS,
+        );
+        let result = manager.integration_repair(IntegrationRepairContext {
+            run: &run,
+            slices: &slices,
+            integration_worktree: &integration_worktree,
+            checks: &[],
+            gate_failure: &gate,
+            trigger: "gate_failed",
+            cancel: &cancel,
+            runner: runner.clone(),
+            config: &config,
+            economics: economics.clone(),
+            verification_cache: &cache,
+        })?;
+
+        assert_eq!(result.status, "fixed");
+        assert_eq!(result.attempts, 1);
+        assert_eq!(result.commit_sha, repair_head);
+        assert_eq!(
+            gitutil::run(
+                repo.path(),
+                &[
+                    "show",
+                    &format!("{}:integration-recovered.txt", run.integration_branch)
+                ],
+            )?
+            .trim(),
+            "fixed after restart"
+        );
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+        let launches = state.list_worker_attempt_ledger(&run.id, INTEGRATION_REPAIR_SCOPE_ID)?;
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].launch_id, ledger.launch_id);
+        assert_eq!(launches[0].state, "succeeded");
+        assert_eq!(economics.snapshot().agent_call_count, 1);
+        let resources = state.list_cockpit_worker_resources(&run.id)?;
+        assert_eq!(resources.len(), 1);
+        assert_eq!(
+            resources[0].terminal_state,
+            "cockpit_worker_result_consumed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_integration_repair_wrapper_blocks_replacement_after_restart() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        init_git_repo(repo.path())?;
+        let artifacts = ArtifactStore::new(repo.path());
+        artifacts.ensure_layout()?;
+        let home = tempfile::tempdir()?;
+        let paths = Paths {
+            root: home.path().join("khazad-home"),
+        };
+        paths.ensure()?;
+        let state = StateStore::open(paths.db_file())?;
+        let run = test_run("run-live-integration-repair", repo.path(), "slice-001")?;
+        state.insert_run(&run)?;
+        let ledger = state.allocate_run_worker_attempt(
+            &run.id,
+            INTEGRATION_REPAIR_SCOPE_ID,
+            1,
+            0,
+            1,
+            0,
+            "integration-repair",
+            &home.path().join("workers"),
+        )?;
+        let schema_sha256 = format!(
+            "{:x}",
+            Sha256::digest(super::REPAIR_RESULT_SCHEMA.as_bytes())
+        );
+        state.bind_worker_result_contract(
+            &run.id,
+            ledger.launch_id,
+            "khazad_owned_wrapper_artifacts",
+            1,
+            &schema_sha256,
+        )?;
+        state.mark_worker_attempt_launched(ledger.launch_id)?;
+        let output_path = artifacts.output_path(&run.id, &format!("{}.json", ledger.output_stem));
+        let wrapper_artifacts = artifacts.pi_wrapper_artifacts_for_output_path(&output_path)?;
+        artifact::write_json(
+            &wrapper_artifacts.status_path,
+            &json!({
+                "state": "launched",
+                "pid": std::process::id(),
+                "updated_at": Utc::now().to_rfc3339()
+            }),
+        )?;
+        let manager = Manager::with_runner(
+            paths,
+            state.clone(),
+            Arc::new(CountingFakeRunner::default()),
+        );
+        let attempt_context = WorkerAttemptContext::new(
+            &run.id,
+            "integration_repair",
+            INTEGRATION_REPAIR_SCOPE_ID,
+            1,
+            Some(ledger.launch_id),
+            Some(&ledger.output_stem),
+            &WorkflowConfig::default(),
+            false,
+        );
+        manager.record_cockpit_worker_start_intent(
+            &run,
+            &attempt_context,
+            CockpitMode::Direct,
+            CockpitWorkerStartResource {
+                source_of_truth: "kd_direct_wrapper_artifacts",
+                kind: "wrapper_status_path",
+                identity: &wrapper_artifacts.status_path.to_string_lossy(),
+                result_path: &wrapper_artifacts.result_path,
+            },
+        )?;
+        state.reconcile_unlaunched_worker_attempts(
+            &run.id,
+            "simulate restart while integration repair wrapper is live",
+        )?;
+
+        let runner = Arc::new(CountingFakeRunner::default());
+        let slices = vec![slice("slice-001")];
+        let gate = GateResult {
+            status: "failed".to_string(),
+            summary: "gate requested repair".to_string(),
+            ..GateResult::default()
+        };
+        let config = WorkflowConfig::default();
+        let cache = VerificationCommandCache::default();
+        let cancel = CancellationToken::new();
+        let error = manager
+            .integration_repair(IntegrationRepairContext {
+                run: &run,
+                slices: &slices,
+                integration_worktree: repo.path(),
+                checks: &[],
+                gate_failure: &gate,
+                trigger: "gate_failed",
+                cancel: &cancel,
+                runner: runner.clone(),
+                config: &config,
+                economics: RunEconomicsRecorder::new(
+                    "auto",
+                    true,
+                    1,
+                    DEFAULT_WORKER_ENVELOPE_RETRY_ATTEMPTS,
+                    DEFAULT_SLICE_REPAIR_ATTEMPTS,
+                    DEFAULT_REPAIR_ATTEMPTS,
+                    MAX_VERIFICATION_RESUME_ATTEMPTS,
+                ),
+                verification_cache: &cache,
+            })
+            .expect_err("live wrapper ownership must block replacement");
+        assert!(
+            error
+                .to_string()
+                .contains("no authoritative terminal lifecycle outcome")
+        );
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+        let launches = state.list_worker_attempt_ledger(&run.id, INTEGRATION_REPAIR_SCOPE_ID)?;
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].launch_id, ledger.launch_id);
+        assert_eq!(launches[0].state, "interrupted");
         Ok(())
     }
 
@@ -16285,7 +21042,16 @@ mod tests {
             ..GateResult::default()
         };
         let config = WorkflowConfig::default();
-        let economics = RunEconomicsRecorder::new("always", true, 1, DEFAULT_REPAIR_ATTEMPTS);
+        let economics = RunEconomicsRecorder::new(
+            "always",
+            true,
+            1,
+            DEFAULT_WORKER_ENVELOPE_RETRY_ATTEMPTS,
+            DEFAULT_SLICE_REPAIR_ATTEMPTS,
+            DEFAULT_REPAIR_ATTEMPTS,
+            MAX_VERIFICATION_RESUME_ATTEMPTS,
+        )
+        .with_durable_store(state.clone(), run.id.clone())?;
         let cache = VerificationCommandCache::default();
         let cancel = CancellationToken::new();
 
@@ -16579,8 +21345,8 @@ mod tests {
                     command: "test \"$KHAZAD_PROFILE\" = quick && test -f slice-001.txt"
                         .to_string(),
                     timeout_seconds: 30,
-                    cwd: String::new(),
                     env,
+                    ..VerifyCommand::default()
                 }],
             },
         );

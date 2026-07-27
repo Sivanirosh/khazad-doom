@@ -1,0 +1,82 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "status": {"type": "string", "enum": ["complete", "blocked", "failed"]},
+    "summary": {"type": "string", "minLength": 1},
+    "commit_sha": {"type": "string"},
+    "commit_message": {"type": "string"},
+    "changed_files": {"type": "array", "items": {"type": "string"}},
+    "public_interfaces_changed": {"type": "array", "items": {"type": "string"}},
+    "tests_run": {"type": "array", "items": {"type": "string"}},
+    "acceptance_status": {
+      "description": "Worker evidence claims only; not approval. Khazad-Doom attests or rejects evidence separately.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "criterion": {"type": "string", "minLength": 1},
+          "status": {"type": "string", "enum": ["satisfied", "blocked", "failed"]},
+          "evidence": {"type": "string", "minLength": 1}
+        },
+        "required": ["criterion", "status", "evidence"]
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string"},
+          "severity": {"type": "string", "enum": ["error", "warning", "info"]},
+          "action": {"type": "string", "enum": ["auto-fix", "ask-user", "no-op"]},
+          "file": {"type": "string"},
+          "line": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+          "description": {"type": "string", "minLength": 1}
+        },
+        "required": ["severity", "action", "description"]
+      }
+    },
+    "finding_dispositions": {
+      "description": "Required for each actionable finding in a successful output. Workers claim disposition only; the daemon/operator attests or rejects it.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "finding_id": {"type": "string"},
+          "finding_index": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+          "disposition": {"type": "string", "enum": ["fixed", "not_applicable", "documented", "proposed"]},
+          "replan_proposal_id": {"type": "string"},
+          "rationale": {"type": "string", "minLength": 1}
+        },
+        "required": ["disposition", "rationale"]
+      }
+    },
+    "candidate_followup_slices": {
+      "description": "Optional complete follow-up slice drafts proposed by the worker. The daemon validates each draft against slice and area-contract rules before creating any replan proposal.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "title": {"type": "string", "minLength": 1},
+          "goal": {"type": "string", "minLength": 1},
+          "areas": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "acceptance": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "verify": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "verify_profile": {"type": "string", "minLength": 1},
+          "depends_on": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "must_ask_if": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "rationale": {"type": "string", "minLength": 1}
+        },
+        "required": ["id", "title", "goal", "areas", "acceptance", "depends_on", "must_ask_if", "rationale"]
+      }
+    },
+    "assumptions": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["status", "summary", "acceptance_status"]
+}

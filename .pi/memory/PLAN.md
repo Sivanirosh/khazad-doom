@@ -1,30 +1,31 @@
 # Plan
 
-## Current baseline
+## Working snapshot
 
-- CA-01 through CA-09 are closed on `main`. The remediation program established verification/publication purity, recoverable terminalization, append-only launch identity, transactional decisions and admission, restart-safe merge authority, coherent status projection, bounded runtime evidence, typed authority/provenance contracts, and shared Rust/Node fixtures.
-- CA-09 implementation `1de3d67` and closure `82bdb04` completed the program. Final Rust, Node, daemon-integration, confinement, clippy, format, fixture, roadmap-truth, and 1/3/10-worker soak gates passed without high- or medium-severity review findings.
-- Preserve the product boundary: JSON Issue Slices authorize bounded work; the daemon owns lifecycle truth, verification, merge, incidents, economics, and handoff; Pi is the real worker harness; Herdr and Pi display state are never correctness evidence.
+- `main` and `origin/main` are at `3a162f6` (typed monitor redesign); version `0.1.0` is still untagged.
+- `fix/pi-event-journal` is pushed at `b7b1b8a` and was installed for live validation, but is not merged into `main`.
+- The current `main` worktree contains broad, uncommitted Normia/cockpit/contract/runtime remediation plus untracked tests and tooling artifacts. Preserve it: inspect status and provenance before editing, resetting, or cleaning.
+- The pre-release ledger mission remains incomplete; `LEDGER-01` is the only instantiated reconciliation slice.
 
-## Ledger reconciliation
+## Immediate priority
 
-- `docs/design/evidence/open-slice-ledger-audit-2026-07-11.json` non-authoritatively classifies the 19 records still open after CA-09: 6 provenance-repair candidates, 6 acceptance-only validations, 4 superseded intents, 2 negative-proof exemption candidates, and 1 bounded remeasurement case.
-- These are historical lifecycle/provenance debt, not 19 fresh implementation tasks. Do not blindly rerun landed work or rewrite failed, blocked, and cancelled runs as completed.
+1. **Stabilize the remediation tree.** Reconcile the dirty worktree with `b7b1b8a`, split or commit reviewable units, and preserve unrelated operator artifacts.
+2. **Close the production boundary defects exposed by Normia.** Acceptance requires:
+   - versioned, recursively strict Worker/Repair result-wire contracts shared by Rust and Node, with daemon semantic/authority checks kept separate;
+   - structured execution and named environment profiles where provenance matters, supervised tool preflight, and typed operator-environment classification that does not spend implementation retries;
+   - one typed observation/diagnosis/decision policy for envelope, environment, cockpit, and transport failures;
+   - restart-safe launch outcomes (`NotStarted`, `Started` with presentation warnings, `StartUnknown`) and bounded multi-tab Herdr degradation without using panes as authority;
+   - blocked-result terminal precedence, installed-runtime contract/version attestation, and a black-box replay proving the earlier cascade does not recur.
+3. **Run release-quality validation.** Rust, Node, conformance fixtures, daemon integration, confinement, clippy, format, package/roadmap checks, relevant Herdr canaries, and independent review must pass from the exact candidate commit.
+4. **Reinstall and restart safely.** Wait for active work to clear, install the exact candidate binary, restart the per-user daemon, and attest installed/running hashes before a final canary.
 
-## Active pre-release mission
+## Then resume release reconciliation
 
-- The operator selected ledger reconciliation instead of tagging `0.1.0` at pushed SHA `2fdacc1`.
-- `docs/design/ledger-reconciliation-mission-2026-07-11.md` defines `LEDGER-01` through `LEDGER-04`. Only `LEDGER-01` is instantiated initially because later typed disposition declarations depend on the lifecycle/schema it introduces.
-- `LEDGER-01` must preserve closed as accepted historical work, add non-accepted retired intent plus typed historical attestation, and apply dispositions only through a successful daemon gate and atomic publication.
-- After `LEDGER-01` closes, reinstall/restart the daemon, then instantiate and execute settled-evidence disposition, bounded current validation, and final release-truth slices in order. The target outcome is 15 accepted, 4 retired, and 0 of the original 19 still open.
-- Full release gates and a separate explicit tag/publish decision remain required after `LEDGER-04`.
+- Execute `LEDGER-01` through `LEDGER-04` from `docs/design/ledger-reconciliation-mission-2026-07-11.md` in order.
+- Preserve historical truth: closed means accepted work; retired intent is non-accepted; failed/blocked/cancelled runs are never rewritten as completed.
+- Target the audited 19 records at 15 accepted, 4 retired, and 0 still open, then rerun full release gates.
+- Tag or publish `0.1.0` only after a separate explicit operator decision.
 
-## Fresh product work
+## Deferred
 
-- No unrelated product implementation is ordered before the ledger mission and release decision complete. Completed Pi, Herdr, native-TUI, repair, attention, frontier, and CA plans are not an active backlog.
-- Deferred post-release direction: a thin authenticated remote/iPhone operator bridge may notify on daemon attention and expose bounded existing daemon commands. It must use feed/RPC state with nonce, expiry, idempotency, and audit; it must not scrape terminals/Herdr or receive workflow authority. Telegram is the current MVP candidate, with Pushover/ntfy only as optional alert fallbacks.
-- Any post-release capability or refactor requires a new bounded slice justified by current evidence.
-
-## Memory hygiene
-
-- Keep project-specific memory in this repo-local `.pi/memory`; reserve home-level memory for Pi/global tooling.
+No unrelated product work before remediation, ledger reconciliation, and the release decision. Post-release, a thin authenticated remote notification/RPC bridge may expose existing daemon attention/actions; it must not scrape terminals or acquire workflow authority.

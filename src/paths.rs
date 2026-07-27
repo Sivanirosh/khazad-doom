@@ -2,6 +2,11 @@ use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CHILD_BINARY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub root: PathBuf,
@@ -70,8 +75,17 @@ impl Paths {
 /// prefer the replacement at the stripped path, then PATH, instead of handing
 /// that non-executable procfs display path to a child process.
 pub(crate) fn khazad_child_binary() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_CHILD_BINARY.with(|value| value.borrow().clone()) {
+        return path;
+    }
     reusable_khazad_binary(std::env::current_exe().ok().as_deref())
         .unwrap_or_else(|| PathBuf::from("khazad-doom"))
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_child_binary(path: Option<PathBuf>) {
+    TEST_CHILD_BINARY.with(|value| *value.borrow_mut() = path);
 }
 
 pub(crate) fn reusable_khazad_binary(current_exe: Option<&Path>) -> Option<PathBuf> {
@@ -160,6 +174,150 @@ mod tests {
         std::fs::set_permissions(&candidate, permissions)?;
 
         assert!(!is_executable(&candidate));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_in_place_upgrade_resolves_and_spawns_the_replacement_executable() -> Result<()> {
+        use std::process::{Command, Stdio};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir()?;
+        let installed = temp.path().join("khazad-doom-test");
+        let staged = temp.path().join("khazad-doom-test.next");
+        let ready = temp.path().join("ready");
+        let proceed = temp.path().join("proceed");
+        let current_test_binary = std::env::current_exe()?;
+        std::fs::copy(&current_test_binary, &installed).with_context(|| {
+            format!(
+                "copy test executable {} to {}",
+                current_test_binary.display(),
+                installed.display()
+            )
+        })?;
+
+        let mut old_process = Command::new(&installed)
+            .args([
+                "--exact",
+                "paths::tests::deleted_current_exe_spawn_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("KHAZAD_DELETED_EXE_HELPER", "1")
+            .env("KHAZAD_DELETED_EXE_READY", &ready)
+            .env("KHAZAD_DELETED_EXE_PROCEED", &proceed)
+            .env("KHAZAD_DELETED_EXE_EXPECTED", &installed)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| {
+                format!("spawn copied long-lived executable {}", installed.display())
+            })?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !ready.exists() {
+            let _ = old_process.kill();
+            let output = old_process.wait_with_output()?;
+            anyhow::bail!(
+                "copied long-lived process did not reach upgrade barrier: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        std::fs::copy(&current_test_binary, &staged).with_context(|| {
+            format!(
+                "stage replacement executable {} from {}",
+                staged.display(),
+                current_test_binary.display()
+            )
+        })?;
+        std::fs::File::open(&staged)?.sync_all()?;
+        std::fs::rename(&staged, &installed).with_context(|| {
+            format!(
+                "atomically replace running executable {} with {}",
+                installed.display(),
+                staged.display()
+            )
+        })?;
+        std::fs::File::open(&installed)?.sync_all()?;
+        // Let the kernel retire any transient writable-executable bookkeeping
+        // before the old process proves the replacement can be spawned.
+        thread::sleep(Duration::from_millis(50));
+        std::fs::write(&proceed, b"continue\n")?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while old_process.try_wait()?.is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if old_process.try_wait()?.is_none() {
+            let _ = old_process.kill();
+        }
+        let output = old_process.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "deleted-executable helper failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "subprocess helper for live_in_place_upgrade_resolves_and_spawns_the_replacement_executable"]
+    fn deleted_current_exe_spawn_helper() -> Result<()> {
+        use std::process::{Command, Stdio};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        if std::env::var_os("KHAZAD_DELETED_EXE_HELPER").is_none() {
+            return Ok(());
+        }
+        let ready = PathBuf::from(
+            std::env::var_os("KHAZAD_DELETED_EXE_READY")
+                .context("KHAZAD_DELETED_EXE_READY missing from deleted-executable helper")?,
+        );
+        let proceed = PathBuf::from(
+            std::env::var_os("KHAZAD_DELETED_EXE_PROCEED")
+                .context("KHAZAD_DELETED_EXE_PROCEED missing from deleted-executable helper")?,
+        );
+        let expected = PathBuf::from(
+            std::env::var_os("KHAZAD_DELETED_EXE_EXPECTED")
+                .context("KHAZAD_DELETED_EXE_EXPECTED missing from deleted-executable helper")?,
+        );
+        std::fs::write(&ready, b"ready\n")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !proceed.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        anyhow::ensure!(proceed.exists(), "upgrade barrier was never released");
+
+        let displayed_current = std::env::current_exe()?;
+        anyhow::ensure!(
+            displayed_current.to_string_lossy().ends_with(" (deleted)"),
+            "Linux did not expose the replaced executable as deleted: {}",
+            displayed_current.display()
+        );
+        let reusable = khazad_child_binary();
+        anyhow::ensure!(
+            reusable == expected,
+            "resolved replacement {} instead of {}",
+            reusable.display(),
+            expected.display()
+        );
+        let status = Command::new(&reusable)
+            .arg("--list")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .with_context(|| format!("spawn replacement executable {}", reusable.display()))?;
+        anyhow::ensure!(status.success(), "replacement executable was not spawnable");
         Ok(())
     }
 

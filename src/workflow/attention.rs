@@ -339,11 +339,16 @@ fn pane_hygiene_intents(events: &[Event], slice_runs: &[SliceRun]) -> Vec<PaneHy
                 SliceStatus::Interrupted => "!",
                 _ => "◐",
             };
-            let label = match event.launch_id.filter(|launch_id| *launch_id > 0) {
+            let status_label = match event.launch_id.filter(|launch_id| *launch_id > 0) {
                 Some(launch_id) => {
                     format!("{marker} {} launch {launch_id} {status}", event.slice_id)
                 }
                 None => format!("{marker} {} {status}", event.slice_id),
+            };
+            let label = if event.worker_slot_name.is_empty() {
+                status_label
+            } else {
+                format!("{}: {status_label}", event.worker_slot_name)
             };
             Some(PaneHygieneIntent {
                 pane_id: event.pane_id,
@@ -831,7 +836,8 @@ mod tests {
                     "pane_id": "pane-1",
                     "slice_id": "slice-001",
                     "launch_id": 41,
-                    "launch_stem": "slice-001.launch-41"
+                    "launch_stem": "slice-001.launch-41",
+                    "worker_slot_name": "worker-1"
                 }),
                 created_at: now,
             },
@@ -843,7 +849,8 @@ mod tests {
                     "pane_id": "pane-1",
                     "slice_id": "slice-001",
                     "launch_id": 41,
-                    "launch_stem": "slice-001.launch-41"
+                    "launch_stem": "slice-001.launch-41",
+                    "worker_slot_name": "worker-1"
                 }),
                 created_at: now,
             },
@@ -882,7 +889,7 @@ mod tests {
         );
         assert_eq!(
             rename_incidents[0].payload["label"],
-            "✓ slice-001 launch 41 merged"
+            "worker-1: ✓ slice-001 launch 41 merged"
         );
         Ok(())
     }

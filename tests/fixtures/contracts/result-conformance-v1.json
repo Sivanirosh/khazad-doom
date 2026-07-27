@@ -1,0 +1,387 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "worker-minimal-valid",
+      "contract": "worker",
+      "valid": true,
+      "value": {
+        "status": "complete",
+        "summary": "implemented",
+        "acceptance_status": []
+      }
+    },
+    {
+      "id": "worker-nested-valid",
+      "contract": "worker",
+      "valid": true,
+      "value": {
+        "status": "complete",
+        "summary": "implemented",
+        "acceptance_status": [
+          {
+            "criterion": "tests pass",
+            "status": "satisfied",
+            "evidence": "cargo test"
+          }
+        ],
+        "findings": [
+          {
+            "id": "f-1",
+            "severity": "warning",
+            "action": "no-op",
+            "file": "src/main.rs",
+            "line": 1,
+            "description": "documented observation"
+          }
+        ],
+        "finding_dispositions": [
+          {
+            "finding_id": "f-1",
+            "disposition": "documented",
+            "rationale": "recorded in the result"
+          }
+        ]
+      }
+    },
+    {
+      "id": "worker-direct-followup-without-profile-valid",
+      "contract": "worker",
+      "valid": true,
+      "value": {
+        "status": "complete",
+        "summary": "implemented with direct verification follow-up",
+        "acceptance_status": [],
+        "candidate_followup_slices": [
+          {
+            "id": "followup-1",
+            "title": "Direct verification follow-up",
+            "goal": "Complete bounded follow-up work",
+            "areas": ["src/"],
+            "acceptance": ["follow-up is complete"],
+            "verify": ["cargo test followup"],
+            "depends_on": ["slice-001"],
+            "must_ask_if": ["intent changes"],
+            "rationale": "The worker found bounded follow-up work."
+          }
+        ]
+      }
+    },
+    {
+      "id": "worker-followup-semantic-verification-deferred",
+      "contract": "worker",
+      "valid": true,
+      "value": {
+        "status": "complete",
+        "summary": "structurally valid follow-up awaiting daemon semantic validation",
+        "acceptance_status": [],
+        "candidate_followup_slices": [
+          {
+            "id": "followup-1",
+            "title": "Incomplete follow-up",
+            "goal": "Complete bounded follow-up work",
+            "areas": ["src/"],
+            "acceptance": ["follow-up is complete"],
+            "depends_on": ["slice-001"],
+            "must_ask_if": ["intent changes"],
+            "rationale": "The daemon separately validates verification authority."
+          }
+        ]
+      }
+    },
+    {
+      "id": "worker-followup-empty-id",
+      "contract": "worker",
+      "valid": false,
+      "value": {
+        "status": "complete",
+        "summary": "invalid empty follow-up identity",
+        "acceptance_status": [],
+        "candidate_followup_slices": [
+          {
+            "id": "",
+            "title": "Follow-up",
+            "goal": "Complete bounded follow-up work",
+            "areas": ["src/"],
+            "acceptance": ["follow-up is complete"],
+            "verify": ["cargo test followup"],
+            "depends_on": ["slice-001"],
+            "must_ask_if": ["intent changes"],
+            "rationale": "An empty identity is structurally invalid."
+          }
+        ]
+      }
+    },
+    {
+      "id": "worker-followup-empty-profile",
+      "contract": "worker",
+      "valid": false,
+      "value": {
+        "status": "complete",
+        "summary": "invalid empty optional profile",
+        "acceptance_status": [],
+        "candidate_followup_slices": [
+          {
+            "id": "followup-1",
+            "title": "Follow-up",
+            "goal": "Complete bounded follow-up work",
+            "areas": ["src/"],
+            "acceptance": ["follow-up is complete"],
+            "verify_profile": "",
+            "depends_on": ["slice-001"],
+            "must_ask_if": ["intent changes"],
+            "rationale": "An explicitly empty profile is structurally invalid."
+          }
+        ]
+      }
+    },
+    {
+      "id": "worker-unsafe-integer-line",
+      "contract": "worker",
+      "valid": false,
+      "value": {
+        "status": "complete",
+        "summary": "invalid unsafe integer",
+        "acceptance_status": [],
+        "findings": [
+          {
+            "severity": "warning",
+            "action": "no-op",
+            "line": 9007199254740992,
+            "description": "line exceeds the shared safe-integer boundary"
+          }
+        ]
+      }
+    },
+    {
+      "id": "worker-null-line",
+      "contract": "worker",
+      "valid": false,
+      "value": {
+        "status": "complete",
+        "summary": "explicit null is not omission",
+        "acceptance_status": [],
+        "findings": [
+          {
+            "severity": "warning",
+            "action": "no-op",
+            "line": null,
+            "description": "line must be an integer when present"
+          }
+        ]
+      }
+    },
+    {
+      "id": "worker-null-finding-index",
+      "contract": "worker",
+      "valid": false,
+      "value": {
+        "status": "complete",
+        "summary": "explicit null is not omission",
+        "acceptance_status": [],
+        "finding_dispositions": [
+          {
+            "finding_index": null,
+            "disposition": "documented",
+            "rationale": "finding_index must be an integer when present"
+          }
+        ]
+      }
+    },
+    {
+      "id": "worker-null-followup-profile",
+      "contract": "worker",
+      "valid": false,
+      "value": {
+        "status": "complete",
+        "summary": "explicit null is not omission",
+        "acceptance_status": [],
+        "candidate_followup_slices": [
+          {
+            "id": "followup-null-profile",
+            "title": "Null profile",
+            "goal": "Reject explicit null",
+            "areas": ["src/"],
+            "acceptance": ["null is rejected"],
+            "verify_profile": null,
+            "depends_on": [],
+            "must_ask_if": [],
+            "rationale": "verify_profile must be a string when present"
+          }
+        ]
+      }
+    },
+    {
+      "id": "worker-root-unknown",
+      "contract": "worker",
+      "valid": false,
+      "value": {
+        "status": "complete",
+        "summary": "implemented",
+        "acceptance_status": [],
+        "slice_id": "daemon-owned"
+      }
+    },
+    {
+      "id": "worker-legacy-acceptance-string",
+      "contract": "worker",
+      "valid": false,
+      "value": {
+        "status": "complete",
+        "summary": "implemented",
+        "acceptance_status": ["legacy evidence"]
+      }
+    },
+    {
+      "id": "worker-acceptance-unknown",
+      "contract": "worker",
+      "valid": false,
+      "value": {
+        "status": "complete",
+        "summary": "implemented",
+        "acceptance_status": [
+          {
+            "criterion": "tests pass",
+            "status": "satisfied",
+            "evidence": "cargo test",
+            "approval": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "worker-disposition-unknown",
+      "contract": "worker",
+      "valid": false,
+      "value": {
+        "status": "complete",
+        "summary": "implemented",
+        "acceptance_status": [],
+        "finding_dispositions": [
+          {
+            "disposition": "fixed",
+            "rationale": "fixed",
+            "evidence": "unexpected"
+          }
+        ]
+      }
+    },
+    {
+      "id": "worker-disposition-missing-rationale",
+      "contract": "worker",
+      "valid": false,
+      "value": {
+        "status": "complete",
+        "summary": "implemented",
+        "acceptance_status": [],
+        "finding_dispositions": [
+          {
+            "disposition": "fixed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "worker-invalid-enum",
+      "contract": "worker",
+      "valid": false,
+      "value": {
+        "status": "done",
+        "summary": "implemented",
+        "acceptance_status": []
+      }
+    },
+    {
+      "id": "worker-missing-acceptance",
+      "contract": "worker",
+      "valid": false,
+      "value": {
+        "status": "complete",
+        "summary": "implemented"
+      }
+    },
+    {
+      "id": "worker-invalid-line-bound",
+      "contract": "worker",
+      "valid": false,
+      "value": {
+        "status": "complete",
+        "summary": "implemented",
+        "acceptance_status": [],
+        "findings": [
+          {
+            "severity": "warning",
+            "action": "no-op",
+            "line": 0,
+            "description": "invalid explicit line"
+          }
+        ]
+      }
+    },
+    {
+      "id": "repair-minimal-valid",
+      "contract": "repair",
+      "valid": true,
+      "value": {
+        "status": "fixed",
+        "summary": "repaired"
+      }
+    },
+    {
+      "id": "repair-no-op-valid",
+      "contract": "repair",
+      "valid": true,
+      "value": {
+        "status": "no-op",
+        "summary": "nothing to repair"
+      }
+    },
+    {
+      "id": "repair-worker-status-invalid",
+      "contract": "repair",
+      "valid": false,
+      "value": {
+        "status": "complete",
+        "summary": "wrong contract root"
+      }
+    },
+    {
+      "id": "repair-followup-empty-area",
+      "contract": "repair",
+      "valid": false,
+      "value": {
+        "status": "fixed",
+        "summary": "invalid repair follow-up",
+        "candidate_followup_slices": [
+          {
+            "id": "repair-followup-1",
+            "title": "Repair follow-up",
+            "goal": "Complete the repair follow-up",
+            "areas": [""],
+            "acceptance": ["repair is complete"],
+            "depends_on": ["slice-001"],
+            "must_ask_if": ["authority changes"],
+            "rationale": "Empty areas are structurally invalid."
+          }
+        ]
+      }
+    },
+    {
+      "id": "repair-finding-unknown",
+      "contract": "repair",
+      "valid": false,
+      "value": {
+        "status": "fixed",
+        "summary": "repaired",
+        "findings": [
+          {
+            "severity": "info",
+            "action": "no-op",
+            "description": "observation",
+            "extra": "unexpected"
+          }
+        ]
+      }
+    }
+  ]
+}

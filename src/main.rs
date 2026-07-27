@@ -18,10 +18,10 @@ fn main() {
     let internal_command = args.next();
     if internal_command.as_deref() == Some(workflow::COMMAND_SUPERVISOR_ARG) {
         let result_fd = args.next().and_then(|value| value.parse::<i32>().ok());
-        let command = args.next();
-        let (Some(result_fd), Some(command)) = (result_fd, command) else {
+        let invocation = args.next();
+        let (Some(result_fd), Some(invocation)) = (result_fd, invocation) else {
             eprintln!(
-                "khazad-doom: verification command supervisor omitted its result descriptor or command"
+                "khazad-doom: verification command supervisor omitted its result descriptor or invocation"
             );
             std::process::exit(125);
         };
@@ -29,7 +29,31 @@ fn main() {
             eprintln!("khazad-doom: verification command supervisor result setup failed: {err:#}");
             std::process::exit(125);
         }
-        match workflow::run_command_supervisor(&command) {
+        let result = match invocation.as_str() {
+            "--exec" => {
+                let Some(executable) = args.next() else {
+                    eprintln!(
+                        "khazad-doom: structured verification supervisor omitted its executable"
+                    );
+                    std::process::exit(125);
+                };
+                workflow::run_structured_command_supervisor(&executable, &args.collect::<Vec<_>>())
+            }
+            "--shell" => {
+                let command = args.next();
+                if command.is_none() || args.next().is_some() {
+                    eprintln!(
+                        "khazad-doom: shell verification supervisor requires exactly one command"
+                    );
+                    std::process::exit(125);
+                }
+                workflow::run_command_supervisor(&command.expect("checked shell command"))
+            }
+            // Backward-compatible private invocation for an in-flight parent
+            // from the preceding release. New parents always send a mode.
+            legacy_command => workflow::run_command_supervisor(legacy_command),
+        };
+        match result {
             Ok(code) => {
                 if let Err(err) = workflow::write_command_supervisor_result(result_fd, None) {
                     eprintln!(

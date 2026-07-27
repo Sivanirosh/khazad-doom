@@ -1,15 +1,17 @@
+use super::economics::merge_durable_allocation_budgets;
 use super::events::{EventKind, RunErrorPayload};
 use super::projection::project_run_at;
 use crate::artifact::CompletionPublicationReceipt;
 use crate::domain::{
-    Event, FrontierAuthorizerRecord, FrontierBudgetConsumption, FrontierBudgetState,
-    FrontierFogRecord, FrontierGeneratedSliceEdge, FrontierOperatorStop, FrontierProposalOutcome,
-    FrontierSummary, FrontierTierReasonRecord, GeneratedSliceRecord, ImplementationSummary,
-    MissionEnvelope, PlanRevisionDecisionSummary, PlanRevisionRecord, PlanRevisions,
-    ReplanProposal, ReplanProposalState, ReplanStatus, Run, RunDetails, RunEconomics, RunIncident,
-    RunProgress, RunStatus, SliceRun, SliceStatus, StatusFeed, StatusSnapshotMetadata,
-    StatusSourceMetadata, StatusTerminalizationProjection, TerminalReason, WorkerAttemptLedger,
-    WorkerProfileEvidence, WorkerQuestion, frontier_classification_annotation,
+    Event, FailureCauseRole, FailureCauseState, FrontierAuthorizerRecord,
+    FrontierBudgetConsumption, FrontierBudgetState, FrontierFogRecord, FrontierGeneratedSliceEdge,
+    FrontierOperatorStop, FrontierProposalOutcome, FrontierSummary, FrontierTierReasonRecord,
+    GeneratedSliceRecord, ImplementationSummary, MissionEnvelope, PlanRevisionDecisionSummary,
+    PlanRevisionRecord, PlanRevisions, ReplanProposal, ReplanProposalState, ReplanStatus, Run,
+    RunDetails, RunEconomics, RunIncident, RunProgress, RunStatus, SliceRun, SliceStatus,
+    StatusFeed, StatusSnapshotMetadata, StatusSourceMetadata, StatusTerminalizationProjection,
+    TerminalReason, WorkerAttemptLedger, WorkerProfileEvidence, WorkerQuestion,
+    WorkflowFailureCause, frontier_classification_annotation,
     frontier_classification_would_auto_promote, replan_decision_commands,
 };
 use crate::state::{RunStateSnapshot, Store as StateStore};
@@ -19,6 +21,39 @@ use std::collections::{HashMap, HashSet};
 
 const DEFAULT_STATUS_EVENTS_LIMIT: usize = 50;
 const TERMINAL_SUMMARY_EVENTS_LIMIT: usize = 500;
+
+fn refresh_status_budget_counts(
+    economics: &mut RunEconomics,
+    worker_attempts: &[WorkerAttemptLedger],
+) {
+    economics.implementation_attempts = economics.implementation_attempts.max(
+        economics
+            .agent_calls
+            .iter()
+            .filter(|call| call.kind == "slice-worker")
+            .map(|call| (call.slice_id.clone(), call.attempt))
+            .collect::<HashSet<_>>()
+            .len(),
+    );
+    economics.worker_envelope_attempts = economics.worker_envelope_attempts.max(
+        economics
+            .agent_calls
+            .iter()
+            .filter(|call| call.kind == "slice-envelope-retry")
+            .count(),
+    );
+    economics.slice_repair_attempts = economics.slice_repair_attempts.max(
+        economics
+            .agent_calls
+            .iter()
+            .filter(|call| call.kind == "slice-repair")
+            .count(),
+    );
+    economics.transport_attempts = economics
+        .transport_attempts
+        .max(economics.agent_calls.len());
+    merge_durable_allocation_budgets(economics, worker_attempts);
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct RunReadModelOptions {
@@ -144,7 +179,11 @@ impl<'a> RunReadModelBuilder<'a> {
             &options,
         )?;
         let run_id = run.id.clone();
-        let economics = indexed_economics(&snapshot)?;
+        let mut economics = indexed_economics(&snapshot)?;
+        if let Some(economics) = economics.as_mut() {
+            economics.operator_blocks = snapshot.questions.len();
+            refresh_status_budget_counts(economics, &snapshot.worker_attempts);
+        }
         let final_report = indexed_final_report(&snapshot)?;
         let run_summary = indexed_run_summary(&snapshot)?;
         let completion_publication = completion_publication(&snapshot.events)?;
@@ -297,6 +336,9 @@ fn worker_attempt_history(
                     } else {
                         "legacy attempt details unavailable".to_string()
                     },
+                    result_contract_source: String::new(),
+                    result_contract_schema_version: 0,
+                    result_contract_sha256: String::new(),
                     activity: None,
                 });
             }
@@ -549,6 +591,28 @@ fn primary_terminal_reason_impl(
         push_unique_command(&mut commands, command);
     }
 
+    let active_cause = WorkflowFailureCause {
+        state: FailureCauseState::Active,
+        role: FailureCauseRole::Primary,
+        kind: source.kind.clone(),
+        phase: source.phase.clone(),
+        summary: source.summary.clone(),
+        resolution_owner: source.resolution_owner.clone(),
+        event_id: source.event_id,
+    };
+    let secondary_causes = source
+        .secondary_failures
+        .iter()
+        .map(|summary| WorkflowFailureCause {
+            state: FailureCauseState::Active,
+            role: FailureCauseRole::Secondary,
+            kind: "secondary_failure".to_string(),
+            phase: source.phase.clone(),
+            summary: summary.clone(),
+            resolution_owner: source.resolution_owner.clone(),
+            event_id: source.event_id,
+        })
+        .collect();
     Some(TerminalReason {
         kind: source.kind,
         resolution_owner: source.resolution_owner,
@@ -559,11 +623,16 @@ fn primary_terminal_reason_impl(
         remediation: source.remediation,
         disposition: source.disposition,
         operator_commands: commands,
+        active_cause: Some(active_cause),
+        resolved_causes: resolved_failure_causes(recent_events),
+        secondary_causes,
     })
 }
 
 struct TerminalReasonSource {
     kind: String,
+    phase: String,
+    event_id: i64,
     resolution_owner: String,
     retryable: bool,
     operator_action_required: bool,
@@ -572,6 +641,7 @@ struct TerminalReasonSource {
     remediation: String,
     disposition: String,
     fix_commands: Vec<String>,
+    secondary_failures: Vec<String>,
 }
 
 fn terminal_reason_source(
@@ -582,7 +652,16 @@ fn terminal_reason_source(
     incident_events: &[Event],
     include_run_summary_evidence: bool,
 ) -> TerminalReasonSource {
-    if let Some(event) = terminal_incident_event(incident_events) {
+    let incident =
+        terminal_incident_event(incident_events).or_else(|| terminal_incident_event(recent_events));
+    let worker_failure = terminal_active_worker_failure_event(incident_events)
+        .or_else(|| terminal_active_worker_failure_event(recent_events));
+    if let Some(event) = incident
+        && worker_failure.is_none_or(|worker| event.id > worker.id)
+    {
+        return terminal_reason_from_event(run, event, include_run_summary_evidence);
+    }
+    if let Some(event) = worker_failure {
         return terminal_reason_from_event(run, event, include_run_summary_evidence);
     }
     if let Some(event) = terminal_run_error_event(incident_events)
@@ -602,6 +681,10 @@ fn terminal_reason_source(
     .to_string();
     TerminalReasonSource {
         kind,
+        phase: progress
+            .map(|progress| progress.phase.clone())
+            .unwrap_or_default(),
+        event_id: 0,
         resolution_owner: default_resolution_owner(run.status),
         retryable: default_retryable(run.status),
         operator_action_required: default_operator_action_required(run.status),
@@ -610,15 +693,45 @@ fn terminal_reason_source(
         remediation: default_remediation(run.status),
         disposition: default_disposition(run.status),
         fix_commands: Vec::new(),
+        secondary_failures: Vec::new(),
     }
 }
 
 fn terminal_incident_event(events: &[Event]) -> Option<&Event> {
     events.iter().rev().find(|event| {
         EventKind::from(event.typ.as_str()) == EventKind::RunIncident
-            && (event.payload.get("failure_kind").is_some()
-                || event.payload.get("operator_action_required").is_some()
-                || payload_string(&event.payload, "severity") == Some("error".to_string()))
+            && (event.payload["operator_action_required"].as_bool() == Some(true)
+                || payload_string(&event.payload, "severity").as_deref() == Some("error"))
+    })
+}
+
+fn terminal_active_worker_failure_event(events: &[Event]) -> Option<&Event> {
+    events.iter().enumerate().rev().find_map(|(index, event)| {
+        if EventKind::from(event.typ.as_str()) != EventKind::WorkerAttemptFailure {
+            return None;
+        }
+        let slice_id = payload_string(&event.payload, "slice_id").unwrap_or_default();
+        let attempt = event.payload["attempt"].as_u64().unwrap_or_default();
+        let envelope_retry = event.payload["envelope_retry"].as_u64().unwrap_or_default();
+        let resolved = events[index + 1..].iter().any(|later| {
+            let later_kind = EventKind::from(later.typ.as_str());
+            let same_slice =
+                payload_string(&later.payload, "slice_id").unwrap_or_default() == slice_id;
+            match later_kind {
+                EventKind::WorkerEnvelopeRetrySucceeded => {
+                    same_slice
+                        && later.payload["attempt"].as_u64().unwrap_or_default() == attempt
+                        && later.payload["envelope_retry"].as_u64().unwrap_or_default()
+                            >= envelope_retry
+                }
+                EventKind::WorkerAttemptFinished => {
+                    same_slice
+                        && payload_string(&later.payload, "state").as_deref() == Some("succeeded")
+                }
+                _ => false,
+            }
+        });
+        (!resolved).then_some(event)
     })
 }
 
@@ -676,6 +789,8 @@ fn terminal_reason_from_event(
     );
     TerminalReasonSource {
         kind,
+        phase: payload_string(payload, "phase").unwrap_or_default(),
+        event_id: event.id,
         resolution_owner,
         retryable,
         operator_action_required,
@@ -684,7 +799,42 @@ fn terminal_reason_from_event(
         remediation: remediation_for(run.status, operator_action_required, retryable),
         disposition: default_disposition(run.status),
         fix_commands: string_array(payload, "fix_commands"),
+        secondary_failures: string_array(payload, "secondary_failures"),
     }
+}
+
+fn resolved_failure_causes(events: &[Event]) -> Vec<WorkflowFailureCause> {
+    let mut causes = Vec::new();
+    for event in events.iter().filter(|event| {
+        EventKind::from(event.typ.as_str()) == EventKind::WorkerEnvelopeRetrySucceeded
+    }) {
+        if let Some(summary) = payload_string(&event.payload, "resolved_failure_summary") {
+            causes.push(WorkflowFailureCause {
+                state: FailureCauseState::Resolved,
+                role: FailureCauseRole::Primary,
+                kind: payload_string(&event.payload, "resolved_failure_kind")
+                    .unwrap_or_else(|| "invalid_worker_output".to_string()),
+                phase: "worker_envelope_retry".to_string(),
+                summary,
+                resolution_owner: "daemon".to_string(),
+                event_id: event.id,
+            });
+        }
+        causes.extend(
+            string_array(&event.payload, "resolved_secondary_failures")
+                .into_iter()
+                .map(|summary| WorkflowFailureCause {
+                    state: FailureCauseState::Resolved,
+                    role: FailureCauseRole::Secondary,
+                    kind: "secondary_worker_envelope_failure".to_string(),
+                    phase: "worker_envelope_retry".to_string(),
+                    summary,
+                    resolution_owner: "daemon".to_string(),
+                    event_id: event.id,
+                }),
+        );
+    }
+    causes
 }
 
 fn terminal_summary_text(
@@ -2399,6 +2549,152 @@ mod worker_attempt_history_tests {
                 .summary,
             "old decisive failure"
         );
+    }
+
+    #[test]
+    fn terminal_reason_keeps_resolved_envelope_failure_separate_from_active_cause() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateStore::open(directory.path().join("state.db")).unwrap();
+        let now = Utc::now();
+        let run = Run {
+            id: "run-typed-failure-causes".to_string(),
+            repo_id: "repo".to_string(),
+            repo_path: directory.path().to_string_lossy().to_string(),
+            status: RunStatus::Failed,
+            base_branch: "main".to_string(),
+            base_sha: "base".to_string(),
+            integration_branch: "integration".to_string(),
+            selected_slice_id: "slice-001".to_string(),
+            error: String::new(),
+            started_at: now,
+            updated_at: now,
+        };
+        state.insert_run(&run).unwrap();
+        state
+            .record_event(
+                &run.id,
+                "worker_attempt_failure",
+                &json!({
+                    "slice_id": "slice-001",
+                    "attempt": 1,
+                    "envelope_retry": 0,
+                    "failure_kind": "invalid_worker_output",
+                    "phase": "worker_output",
+                    "summary": "worker returned malformed JSON"
+                }),
+            )
+            .unwrap();
+        state
+            .record_event(
+                &run.id,
+                "worker_envelope_retry_succeeded",
+                &json!({
+                    "slice_id": "slice-001",
+                    "attempt": 1,
+                    "envelope_retry": 1,
+                    "resolved_failure_kind": "invalid_worker_output",
+                    "resolved_failure_summary": "worker returned malformed JSON"
+                }),
+            )
+            .unwrap();
+        state
+            .record_event(
+                &run.id,
+                "worker_attempt_failure",
+                &json!({
+                    "slice_id": "slice-001",
+                    "attempt": 1,
+                    "envelope_retry": 1,
+                    "failure_kind": "verification_failed",
+                    "phase": "verification",
+                    "summary": "integration test failed",
+                    "secondary_failures": ["cleanup warning"]
+                }),
+            )
+            .unwrap();
+        state
+            .record_event(
+                &run.id,
+                "run_error",
+                &json!({ "error": "integration test failed; cleanup warning" }),
+            )
+            .unwrap();
+
+        let model = RunReadModelBuilder::new(&state)
+            .snapshot(&run.id, RunReadModelOptions::status(1))
+            .unwrap();
+        let reason = model.details.primary_terminal_reason.unwrap();
+        let active = reason.active_cause.expect("active cause");
+        assert_eq!(active.kind, "verification_failed");
+        assert_eq!(active.phase, "verification");
+        assert_eq!(active.summary, "integration test failed");
+        assert_eq!(reason.resolved_causes.len(), 1);
+        assert_eq!(reason.resolved_causes[0].kind, "invalid_worker_output");
+        assert_eq!(reason.secondary_causes.len(), 1);
+        assert_eq!(reason.secondary_causes[0].summary, "cleanup warning");
+    }
+
+    #[test]
+    fn resolved_warning_cannot_hide_a_later_terminal_worker_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateStore::open(directory.path().join("state.db")).unwrap();
+        let now = Utc::now();
+        let run = Run {
+            id: "run-warning-before-terminal-failure".to_string(),
+            repo_id: "repo".to_string(),
+            repo_path: directory.path().to_string_lossy().to_string(),
+            status: RunStatus::Failed,
+            base_branch: "main".to_string(),
+            base_sha: "base".to_string(),
+            integration_branch: "integration".to_string(),
+            selected_slice_id: "slice-001".to_string(),
+            error: "verification failed".to_string(),
+            started_at: now,
+            updated_at: now,
+        };
+        state.insert_run(&run).unwrap();
+        state
+            .record_event(
+                &run.id,
+                "run_incident",
+                &json!({
+                    "severity": "warning",
+                    "kind": "cockpit_worker_result_consumed",
+                    "failure_kind": "recovered_result",
+                    "operator_action_required": false,
+                    "message": "authoritative result replay completed"
+                }),
+            )
+            .unwrap();
+        state
+            .record_event(
+                &run.id,
+                "worker_attempt_failure",
+                &json!({
+                    "slice_id": "slice-001",
+                    "attempt": 1,
+                    "envelope_retry": 0,
+                    "failure_kind": "verification_failed",
+                    "phase": "verification",
+                    "summary": "verification failed"
+                }),
+            )
+            .unwrap();
+        state
+            .record_event(&run.id, "run_error", &json!({"error": "run failed"}))
+            .unwrap();
+
+        let model = RunReadModelBuilder::new(&state)
+            .snapshot(&run.id, RunReadModelOptions::status(1))
+            .unwrap();
+        let active = model
+            .details
+            .primary_terminal_reason
+            .unwrap()
+            .active_cause
+            .unwrap();
+        assert_eq!(active.kind, "verification_failed");
+        assert_eq!(active.summary, "verification failed");
     }
 
     #[test]

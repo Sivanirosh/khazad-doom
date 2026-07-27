@@ -133,12 +133,29 @@ test('submit_worker_result writes a terminating artifact without reading termina
 			assert.equal(result.details.result_path, resultPath);
 
 			const artifact = JSON.parse(await fs.readFile(resultPath, 'utf8'));
-			assert.equal(artifact.schema_version, 1);
-			assert.equal(artifact.source, 'khazad_worker_submit_worker_result_v1');
+			assert.equal(artifact.schema_version, 2);
+			assert.equal(artifact.source, 'khazad_worker_submit_worker_result_v2');
+			assert.match(artifact.result_contract_sha256, /^[a-f0-9]{64}$/);
 			assert.equal(artifact.run_id, 'kd-proof-run');
 			assert.equal(artifact.slice_id, 'TUI-PROOF-01');
 			assert.equal(artifact.attempt, 2);
 			assert.deepEqual(artifact.result, validWorkerResult());
+
+			const replay = await tool.execute('call-2-replay', validWorkerResult());
+			assert.equal(replay.details.written, false);
+			assert.equal(replay.details.idempotent_replay, true);
+			await assert.rejects(
+				tool.execute(
+					'call-2-conflict',
+					validWorkerResult({ summary: 'conflicting second submission' }),
+				),
+				/conflicting authoritative content/,
+			);
+			assert.deepEqual(
+				JSON.parse(await fs.readFile(resultPath, 'utf8')),
+				artifact,
+				'first authoritative submission must remain unchanged',
+			);
 		},
 	);
 });
@@ -163,6 +180,71 @@ test('submit_worker_result rejects invalid and out-of-contract worker JSON witho
 			assert.equal(outOfContract.terminate, undefined);
 			assert.match(outOfContract.details.error, /not part of the worker result contract/);
 
+			const nestedDrift = await tool.execute(
+				'call-5',
+				validWorkerResult({
+					finding_dispositions: [
+						{ disposition: 'fixed', rationale: 'fixed', evidence: 'unexpected' },
+					],
+				}),
+			);
+			assert.equal(nestedDrift.details.written, false);
+			assert.match(nestedDrift.details.error, /finding_dispositions\[0\]\.evidence/);
+
+			const unsafeInteger = await tool.execute(
+				'call-6',
+				validWorkerResult({
+					findings: [
+						{
+							severity: 'warning',
+							action: 'no-op',
+							line: 9_007_199_254_740_992,
+							description: 'Unsafe cross-runtime integer.',
+						},
+					],
+				}),
+			);
+			assert.equal(unsafeInteger.details.written, false);
+			assert.match(unsafeInteger.details.error, /findings\[0\]\.line/);
+
+			await assert.rejects(fs.access(resultPath));
+		},
+	);
+});
+
+test('submit_worker_result recursively enforces schema maximum bounds', async () => {
+	const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'khazad-worker-maximum-'));
+	const schema = JSON.parse(
+		await fs.readFile(new URL('../../contracts/result/worker-v1.schema.json', import.meta.url), 'utf8'),
+	);
+	schema.properties.findings.items.properties.line.maximum = 10;
+	const schemaPath = path.join(tmp, 'worker.schema.json');
+	const resultPath = path.join(tmp, 'result.json');
+	await fs.writeFile(schemaPath, JSON.stringify(schema));
+	await withEnv(
+		{
+			KHAZAD_RESULT_SCHEMA_PATH: schemaPath,
+			KHAZAD_RESULT_SCHEMA_SHA256: undefined,
+			KHAZAD_WORKER_RESULT_PATH: resultPath,
+			KHAZAD_SLICE_ID: 'MAXIMUM-TEST',
+		},
+		async () => {
+			const tool = registeredTools().get('submit_worker_result');
+			const rejected = await tool.execute(
+				'call-maximum',
+				validWorkerResult({
+					findings: [
+						{
+							severity: 'warning',
+							action: 'no-op',
+							line: 11,
+							description: 'Above the injected bound.',
+						},
+					],
+				}),
+			);
+			assert.equal(rejected.details.written, false);
+			assert.match(rejected.details.error, /findings\[0\]\.line must be at most 10/);
 			await assert.rejects(fs.access(resultPath));
 		},
 	);

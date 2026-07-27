@@ -2,10 +2,10 @@ use crate::domain::{
     DecisionCommandOutcome, Event, FrontierBudgetState, FrontierClassification,
     IntegrationMergeCompletion, IntegrationMergeIntent, IntegrationMergeKind,
     IntegrationMergeState, MissionEnvelope, ReplanDecision, ReplanEvidenceLink, ReplanProposal,
-    ReplanProposalSource, ReplanProposalState, ReplanProposedChange, Run, RunLaunchAction,
-    RunLaunchIntent, RunLaunchState, RunProgress, RunStatus, SliceRun, SliceStatus,
-    StatusSnapshotRevision, WorkerAttemptLedger, WorkerAttemptProgress, WorkerQuestion,
-    WorkerQuestionAnswerSource, WorkerQuestionRecommendation,
+    ReplanProposalSource, ReplanProposalState, ReplanProposedChange, Run, RunEconomics,
+    RunLaunchAction, RunLaunchIntent, RunLaunchState, RunProgress, RunStatus, SliceRun,
+    SliceStatus, StatusSnapshotRevision, WorkerAttemptLedger, WorkerAttemptProgress,
+    WorkerQuestion, WorkerQuestionAnswerSource, WorkerQuestionRecommendation,
 };
 use crate::pi_contract;
 use anyhow::{Context, Result};
@@ -26,6 +26,356 @@ pub struct Repo {
 #[derive(Debug, Clone)]
 pub struct Store {
     path: PathBuf,
+}
+
+fn cockpit_launch_identity(payload: &serde_json::Value) -> Option<i64> {
+    payload
+        .get("launch_identity")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| i64::try_from(value).ok())
+}
+
+fn project_cockpit_resource_event(
+    conn: &Connection,
+    event_id: i64,
+    run_id: &str,
+    typ: &str,
+    payload_json: &str,
+) -> Result<()> {
+    let payload: serde_json::Value = serde_json::from_str(payload_json)?;
+    match typ {
+        crate::workflow::events::COCKPIT_WORKER_START_INTENT => {
+            let Some(launch_identity) = cockpit_launch_identity(&payload) else {
+                return Ok(());
+            };
+            conn.execute(
+                r#"INSERT INTO cockpit_worker_resources (
+                       run_id, launch_identity, slice_id, attempt, launch_id, launch_stem,
+                       resource_kind, resource_identity, result_path, source_of_truth,
+                       start_outcome, updated_event_id
+                   ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'StartIntent', ?11)
+                   ON CONFLICT(run_id, launch_identity) DO UPDATE SET
+                       slice_id=excluded.slice_id,
+                       attempt=excluded.attempt,
+                       launch_id=excluded.launch_id,
+                       launch_stem=excluded.launch_stem,
+                       start_outcome=CASE
+                         WHEN cockpit_worker_resources.resource_kind=excluded.resource_kind
+                          AND cockpit_worker_resources.resource_identity=excluded.resource_identity
+                          AND cockpit_worker_resources.result_path=excluded.result_path
+                          AND cockpit_worker_resources.source_of_truth=excluded.source_of_truth
+                         THEN cockpit_worker_resources.start_outcome ELSE 'StartIntent' END,
+                       terminal_state=CASE
+                         WHEN cockpit_worker_resources.resource_kind=excluded.resource_kind
+                          AND cockpit_worker_resources.resource_identity=excluded.resource_identity
+                          AND cockpit_worker_resources.result_path=excluded.result_path
+                          AND cockpit_worker_resources.source_of_truth=excluded.source_of_truth
+                         THEN cockpit_worker_resources.terminal_state ELSE '' END,
+                       pane_id=CASE
+                         WHEN cockpit_worker_resources.resource_kind=excluded.resource_kind
+                          AND cockpit_worker_resources.resource_identity=excluded.resource_identity
+                          AND cockpit_worker_resources.result_path=excluded.result_path
+                          AND cockpit_worker_resources.source_of_truth=excluded.source_of_truth
+                         THEN cockpit_worker_resources.pane_id ELSE '' END,
+                       agent_name=CASE
+                         WHEN cockpit_worker_resources.resource_kind=excluded.resource_kind
+                          AND cockpit_worker_resources.resource_identity=excluded.resource_identity
+                          AND cockpit_worker_resources.result_path=excluded.result_path
+                          AND cockpit_worker_resources.source_of_truth=excluded.source_of_truth
+                         THEN cockpit_worker_resources.agent_name ELSE '' END,
+                       worker_slot_name=CASE
+                         WHEN cockpit_worker_resources.resource_kind=excluded.resource_kind
+                          AND cockpit_worker_resources.resource_identity=excluded.resource_identity
+                          AND cockpit_worker_resources.result_path=excluded.result_path
+                          AND cockpit_worker_resources.source_of_truth=excluded.source_of_truth
+                         THEN cockpit_worker_resources.worker_slot_name ELSE '' END,
+                       resource_kind=excluded.resource_kind,
+                       resource_identity=excluded.resource_identity,
+                       result_path=excluded.result_path,
+                       source_of_truth=excluded.source_of_truth,
+                       updated_event_id=excluded.updated_event_id"#,
+                params![
+                    run_id,
+                    launch_identity,
+                    payload["slice_id"].as_str().unwrap_or_default(),
+                    payload["attempt"].as_u64().unwrap_or_default() as i64,
+                    payload["launch_id"].as_i64(),
+                    payload["launch_stem"].as_str().unwrap_or_default(),
+                    payload["resource_kind"].as_str().unwrap_or_default(),
+                    payload["resource_identity"].as_str().unwrap_or_default(),
+                    payload["result_path"].as_str().unwrap_or_default(),
+                    payload["source_of_truth"].as_str().unwrap_or_default(),
+                    event_id,
+                ],
+            )?;
+        }
+        crate::workflow::events::COCKPIT_WORKER_READY => {
+            let Some(launch_identity) = cockpit_launch_identity(&payload) else {
+                return Ok(());
+            };
+            conn.execute(
+                r#"INSERT INTO cockpit_worker_resources (
+                       run_id, launch_identity, slice_id, attempt, launch_id, launch_stem,
+                       source_of_truth, start_outcome, pane_id, agent_name, worker_slot_name,
+                       updated_event_id
+                   ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                   ON CONFLICT(run_id, launch_identity) DO UPDATE SET
+                       slice_id=excluded.slice_id,
+                       attempt=excluded.attempt,
+                       launch_id=excluded.launch_id,
+                       launch_stem=excluded.launch_stem,
+                       source_of_truth=excluded.source_of_truth,
+                       start_outcome=excluded.start_outcome,
+                       pane_id=excluded.pane_id,
+                       agent_name=excluded.agent_name,
+                       worker_slot_name=excluded.worker_slot_name,
+                       updated_event_id=excluded.updated_event_id"#,
+                params![
+                    run_id,
+                    launch_identity,
+                    payload["slice_id"].as_str().unwrap_or_default(),
+                    payload["attempt"].as_u64().unwrap_or_default() as i64,
+                    payload["launch_id"].as_i64(),
+                    payload["launch_stem"].as_str().unwrap_or_default(),
+                    payload["source_of_truth"].as_str().unwrap_or_default(),
+                    payload["launch_outcome"].as_str().unwrap_or_default(),
+                    payload["pane_id"].as_str().unwrap_or_default(),
+                    payload["agent_name"].as_str().unwrap_or_default(),
+                    payload["worker_slot_name"].as_str().unwrap_or_default(),
+                    event_id,
+                ],
+            )?;
+        }
+        crate::workflow::events::RUN_INCIDENT => {
+            let kind = payload["kind"].as_str().unwrap_or_default();
+            if matches!(
+                kind,
+                "cockpit_worker_fallback"
+                    | "cockpit_worker_reconciled"
+                    | "cockpit_worker_result_consumed"
+                    | "cockpit_worker_terminal_observed"
+            ) {
+                if let Some(launch_identity) = cockpit_launch_identity(&payload) {
+                    let terminal_state = if kind == "cockpit_worker_terminal_observed"
+                        && payload["source_of_truth"].as_str() == Some("wrapper_result_published")
+                    {
+                        "cockpit_worker_result_published"
+                    } else {
+                        kind
+                    };
+                    conn.execute(
+                        r#"UPDATE cockpit_worker_resources
+                           SET terminal_state=?3, updated_event_id=?4
+                           WHERE run_id=?1 AND launch_identity=?2"#,
+                        params![run_id, launch_identity, terminal_state, event_id],
+                    )?;
+                    // Keep terminal lifecycle evidence for diagnosis, but do
+                    // not let presentation-free history grow without bound.
+                    conn.execute(
+                        r#"DELETE FROM cockpit_worker_resources
+                           WHERE rowid IN (
+                             SELECT rowid FROM cockpit_worker_resources
+                             WHERE run_id=?1
+                               AND terminal_state<>''
+                               AND terminal_state<>'cockpit_worker_result_published'
+                               AND pane_id=''
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM worker_attempt_ledger AS launch
+                                 WHERE launch.launch_id=cockpit_worker_resources.launch_id
+                                   AND launch.state IN ('running', 'interrupted')
+                               )
+                             ORDER BY updated_event_id DESC
+                             LIMIT -1 OFFSET 16
+                           )"#,
+                        params![run_id],
+                    )?;
+                }
+            } else if kind == "cockpit_worker_reconciliation_attempted"
+                && let Some(launch_identity) = cockpit_launch_identity(&payload)
+            {
+                // Presentation cleanup may clear a stale live pane reference,
+                // but it never clears durable launch ownership or supplies a
+                // terminal lifecycle state.
+                conn.execute(
+                    r#"UPDATE cockpit_worker_resources
+                       SET pane_id='', updated_event_id=?3
+                       WHERE run_id=?1 AND launch_identity=?2"#,
+                    params![run_id, launch_identity, event_id],
+                )?;
+                conn.execute(
+                    r#"DELETE FROM cockpit_worker_resources
+                       WHERE rowid IN (
+                         SELECT rowid FROM cockpit_worker_resources
+                         WHERE run_id=?1
+                           AND terminal_state<>''
+                           AND terminal_state<>'cockpit_worker_result_published'
+                           AND pane_id=''
+                           AND NOT EXISTS (
+                             SELECT 1 FROM worker_attempt_ledger AS launch
+                             WHERE launch.launch_id=cockpit_worker_resources.launch_id
+                               AND launch.state IN ('running', 'interrupted')
+                           )
+                         ORDER BY updated_event_id DESC
+                         LIMIT -1 OFFSET 16
+                       )"#,
+                    params![run_id],
+                )?;
+            } else if kind == "cockpit_worker_start_unknown"
+                && let Some(launch_identity) = cockpit_launch_identity(&payload)
+            {
+                conn.execute(
+                    r#"UPDATE cockpit_worker_resources
+                       SET start_outcome='StartUnknown', updated_event_id=?3
+                       WHERE run_id=?1 AND launch_identity=?2"#,
+                    params![run_id, launch_identity, event_id],
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn backfill_cockpit_resource_projection(conn: &Connection) -> Result<()> {
+    const BATCH_SIZE: i64 = 1_000;
+    let mut projected_through: i64 = conn.query_row(
+        "SELECT last_event_id FROM cockpit_resource_projection WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    loop {
+        let mut statement = conn.prepare(
+            r#"SELECT id, run_id, type, payload_json FROM events
+               WHERE id>?1 AND (
+                 type IN (?3, ?4)
+                 OR (
+                   type=?5
+                   AND CASE WHEN json_valid(payload_json)
+                            THEN COALESCE(json_extract(payload_json, '$.kind'), '')
+                            ELSE '__invalid_json__'
+                       END IN (?6, ?7, ?8, ?9, ?10, ?11, '__invalid_json__')
+                 )
+               )
+               ORDER BY id ASC LIMIT ?2"#,
+        )?;
+        let events = statement
+            .query_map(
+                params![
+                    projected_through,
+                    BATCH_SIZE,
+                    crate::workflow::events::COCKPIT_WORKER_START_INTENT,
+                    crate::workflow::events::COCKPIT_WORKER_READY,
+                    crate::workflow::events::RUN_INCIDENT,
+                    "cockpit_worker_fallback",
+                    "cockpit_worker_reconciled",
+                    "cockpit_worker_result_consumed",
+                    "cockpit_worker_terminal_observed",
+                    "cockpit_worker_reconciliation_attempted",
+                    "cockpit_worker_start_unknown",
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        if events.is_empty() {
+            break;
+        }
+        let batch_len = events.len();
+        for (event_id, run_id, typ, payload_json) in events {
+            project_cockpit_resource_event(conn, event_id, &run_id, &typ, &payload_json)?;
+            projected_through = event_id;
+        }
+        conn.execute(
+            "UPDATE cockpit_resource_projection SET last_event_id=?1 WHERE singleton=1",
+            params![projected_through],
+        )?;
+        if batch_len < BATCH_SIZE as usize {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn migrate_worker_result_contract_authority(conn: &Connection) -> Result<()> {
+    let applied = conn
+        .query_row(
+            "SELECT 1 FROM state_migrations WHERE name='worker_result_contract_v2'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if applied {
+        return Ok(());
+    }
+    // Every row present before this migration was launched by a runtime whose
+    // durable ledger predated v2 contract authority. New rows remain blank
+    // until the daemon binds their exact contract before any external start.
+    conn.execute(
+        r#"UPDATE worker_attempt_ledger
+           SET result_contract_source='legacy_pre_v2',
+               result_contract_schema_version=1
+           WHERE result_contract_source=''"#,
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO state_migrations (name, applied_at) VALUES ('worker_result_contract_v2', ?1)",
+        params![Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+fn rebuild_or_backfill_cockpit_resource_projection(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.query_row(
+        "SELECT projection_version FROM cockpit_resource_projection WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    if version < 5 {
+        // Projection v1 could skip transactional events, v2 treated a daemon
+        // worker-attempt finish as process-terminal, and v3 deleted fallback
+        // lifecycle history. V4 retained bounded terminal history; v5 keeps a
+        // published-but-unconsumed result authoritative until daemon replay.
+        // Rebuild once from append-only event authority.
+        conn.execute("DELETE FROM cockpit_worker_resources", [])?;
+        conn.execute(
+            "UPDATE cockpit_resource_projection SET last_event_id=0 WHERE singleton=1",
+            [],
+        )?;
+        backfill_cockpit_resource_projection(conn)?;
+        conn.execute(
+            "UPDATE cockpit_resource_projection SET projection_version=5 WHERE singleton=1",
+            [],
+        )?;
+        return Ok(());
+    }
+    backfill_cockpit_resource_projection(conn)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CockpitWorkerResourceRecord {
+    pub(crate) run_id: String,
+    pub(crate) slice_id: String,
+    pub(crate) attempt: usize,
+    pub(crate) launch_id: Option<i64>,
+    pub(crate) launch_stem: String,
+    pub(crate) launch_identity: usize,
+    pub(crate) resource_kind: String,
+    pub(crate) resource_identity: String,
+    pub(crate) result_path: String,
+    pub(crate) source_of_truth: String,
+    pub(crate) start_outcome: String,
+    pub(crate) pane_id: String,
+    pub(crate) agent_name: String,
+    pub(crate) worker_slot_name: String,
+    pub(crate) terminal_state: String,
 }
 
 #[derive(Debug, Clone)]
@@ -618,6 +968,42 @@ impl ProgressReporter {
     }
 }
 
+fn persist_verification_resume_economics_tx(tx: &Transaction<'_>, run_id: &str) -> Result<()> {
+    let attempts: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(attempts), 0) FROM verification_resume_budget WHERE run_id=?1",
+        params![run_id],
+        |row| row.get(0),
+    )?;
+    let existing = tx
+        .query_row(
+            "SELECT payload_json FROM run_economics WHERE run_id=?1",
+            params![run_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let mut economics = existing
+        .map(|payload| {
+            serde_json::from_str::<RunEconomics>(&payload)
+                .context("decode durable economics while claiming verification resume")
+        })
+        .transpose()?
+        .unwrap_or_default();
+    economics.verification_resume_attempts = attempts.max(0) as usize;
+    tx.execute(
+        r#"INSERT INTO run_economics (run_id, payload_json, updated_at)
+           VALUES (?1, ?2, ?3)
+           ON CONFLICT(run_id) DO UPDATE SET
+             payload_json=excluded.payload_json,
+             updated_at=excluded.updated_at"#,
+        params![
+            run_id,
+            serde_json::to_string(&economics)?,
+            Utc::now().to_rfc3339()
+        ],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
@@ -640,7 +1026,7 @@ impl Store {
     }
 
     fn init(&self) -> Result<()> {
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS repos (
@@ -786,6 +1172,58 @@ impl Store {
                 type TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_cockpit_lifecycle ON events(
+                type,
+                CASE WHEN json_valid(payload_json)
+                     THEN COALESCE(json_extract(payload_json, '$.kind'), '')
+                     ELSE '__invalid_json__'
+                END,
+                id
+            );
+            CREATE TABLE IF NOT EXISTS cockpit_worker_resources (
+                run_id TEXT NOT NULL,
+                launch_identity INTEGER NOT NULL,
+                slice_id TEXT NOT NULL,
+                attempt INTEGER NOT NULL DEFAULT 0,
+                launch_id INTEGER,
+                launch_stem TEXT NOT NULL DEFAULT '',
+                resource_kind TEXT NOT NULL DEFAULT '',
+                resource_identity TEXT NOT NULL DEFAULT '',
+                result_path TEXT NOT NULL DEFAULT '',
+                source_of_truth TEXT NOT NULL DEFAULT '',
+                start_outcome TEXT NOT NULL DEFAULT 'StartIntent',
+                pane_id TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                worker_slot_name TEXT NOT NULL DEFAULT '',
+                terminal_state TEXT NOT NULL DEFAULT '',
+                updated_event_id INTEGER NOT NULL,
+                PRIMARY KEY (run_id, launch_identity)
+            );
+            CREATE INDEX IF NOT EXISTS cockpit_worker_resources_run_slice_idx
+                ON cockpit_worker_resources (run_id, slice_id, launch_identity);
+            CREATE TABLE IF NOT EXISTS cockpit_resource_projection (
+                singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+                last_event_id INTEGER NOT NULL DEFAULT 0,
+                projection_version INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO cockpit_resource_projection (singleton, last_event_id)
+                VALUES (1, 0);
+            CREATE TABLE IF NOT EXISTS state_migrations (
+                name TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS run_economics (
+                run_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS verification_resume_budget (
+                run_id TEXT NOT NULL,
+                slice_id TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (run_id, slice_id)
             );
             CREATE TABLE IF NOT EXISTS terminal_transitions (
                 run_id TEXT PRIMARY KEY,
@@ -991,6 +1429,30 @@ impl Store {
         )?;
         ensure_column(
             &conn,
+            "worker_attempt_ledger",
+            "result_contract_source",
+            "result_contract_source TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column(
+            &conn,
+            "worker_attempt_ledger",
+            "result_contract_schema_version",
+            "result_contract_schema_version INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "worker_attempt_ledger",
+            "result_contract_sha256",
+            "result_contract_sha256 TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column(
+            &conn,
+            "cockpit_resource_projection",
+            "projection_version",
+            "projection_version INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
             "worker_questions",
             "timeout_seconds",
             "timeout_seconds INTEGER NOT NULL DEFAULT 0",
@@ -1080,6 +1542,10 @@ impl Store {
             "cleanup_completed_at TEXT NOT NULL DEFAULT ''",
         )?;
         migrate_run_selected_slices(&conn)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        migrate_worker_result_contract_authority(&tx)?;
+        rebuild_or_backfill_cockpit_resource_projection(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2614,7 +3080,58 @@ impl Store {
             launched_at: None,
             finished_at: None,
             failure_cause: String::new(),
+            result_contract_source: String::new(),
+            result_contract_schema_version: 0,
+            result_contract_sha256: String::new(),
             activity: None,
+        })
+    }
+
+    pub fn reopen_unlaunched_worker_attempt(&self, launch_id: i64) -> Result<WorkerAttemptLedger> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ledger = query_worker_attempt_ledger(&tx, launch_id)?
+            .context("cannot reopen missing unlaunched worker attempt")?;
+        let run_status: String = tx.query_row(
+            "SELECT status FROM runs WHERE id=?1",
+            params![&ledger.run_id],
+            |row| row.get(0),
+        )?;
+        if run_status != "running"
+            || ledger.kind != "slice-worker"
+            || !matches!(
+                ledger.state.as_str(),
+                "allocated" | "interrupted" | "failed"
+            )
+            || ledger.launched_at.is_some()
+            || !ledger.result_contract_source.is_empty()
+        {
+            anyhow::bail!("worker attempt {launch_id} is not a reusable unlaunched identity");
+        }
+        tx.execute(
+            r#"UPDATE worker_attempt_ledger
+               SET state='allocated', finished_at='', failure_cause='', worker_token_hash=''
+               WHERE launch_id=?1"#,
+            params![launch_id],
+        )?;
+        tx.execute(
+            r#"INSERT INTO slice_runs (run_id, slice_id, status, branch, attempts)
+               VALUES (?1, ?2, 'running', ?3, ?4)
+               ON CONFLICT(run_id, slice_id) DO UPDATE SET
+                 status='running', branch=excluded.branch, attempts=excluded.attempts"#,
+            params![
+                &ledger.run_id,
+                &ledger.slice_id,
+                &ledger.branch,
+                ledger.worker_retry_ordinal as i64
+            ],
+        )?;
+        tx.commit()?;
+        Ok(WorkerAttemptLedger {
+            state: "allocated".to_string(),
+            finished_at: None,
+            failure_cause: String::new(),
+            ..ledger
         })
     }
 
@@ -2643,6 +3160,58 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn bind_worker_result_contract(
+        &self,
+        run_id: &str,
+        launch_id: i64,
+        source: &str,
+        schema_version: usize,
+        sha256: &str,
+    ) -> Result<()> {
+        if source.trim().is_empty() || schema_version == 0 {
+            anyhow::bail!("worker result contract requires a source and schema version");
+        }
+        if !sha256.is_empty()
+            && (sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            anyhow::bail!("worker result contract SHA-256 must be 64 hexadecimal characters");
+        }
+        let conn = self.conn()?;
+        let updated = conn.execute(
+            r#"UPDATE worker_attempt_ledger
+               SET result_contract_source=?1,
+                   result_contract_schema_version=?2,
+                   result_contract_sha256=?3
+               WHERE run_id=?4 AND launch_id=?5
+                 AND state IN ('allocated', 'running')
+                 AND result_contract_source=''"#,
+            params![source, schema_version as i64, sha256, run_id, launch_id],
+        )?;
+        if updated == 1 {
+            return Ok(());
+        }
+        let existing: Option<(String, i64, String)> = conn
+            .query_row(
+                r#"SELECT result_contract_source, result_contract_schema_version,
+                          result_contract_sha256
+                   FROM worker_attempt_ledger
+                   WHERE run_id=?1 AND launch_id=?2"#,
+                params![run_id, launch_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if existing.is_some_and(|(existing_source, existing_version, existing_sha256)| {
+            existing_source == source
+                && existing_version == schema_version as i64
+                && existing_sha256 == sha256
+        }) {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "cannot bind result contract for missing, terminal, or differently-bound worker launch {launch_id} in run {run_id}"
+        )
     }
 
     #[allow(dead_code)]
@@ -2692,6 +3261,62 @@ impl Store {
         Ok(())
     }
 
+    pub fn finish_recovered_worker_attempt(
+        &self,
+        launch_id: i64,
+        state: &str,
+        failure_cause: &str,
+    ) -> Result<()> {
+        if !matches!(state, "succeeded" | "failed") {
+            anyhow::bail!("recovered worker attempt must finish as succeeded or failed");
+        }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (run_id, slice_id, prior_state, contract_source): (String, String, String, String) = tx
+            .query_row(
+                r#"SELECT run_id, slice_id, state, result_contract_source
+                   FROM worker_attempt_ledger WHERE launch_id=?1"#,
+                params![launch_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
+            .context("cannot finish missing recovered worker attempt")?;
+        if prior_state == state {
+            return Ok(());
+        }
+        if !matches!(prior_state.as_str(), "running" | "interrupted") || contract_source.is_empty()
+        {
+            anyhow::bail!(
+                "cannot finish recovered worker attempt {launch_id} from {prior_state} without launch-bound result authority"
+            );
+        }
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            r#"UPDATE worker_attempt_ledger
+               SET state=?1, finished_at=?2, failure_cause=?3
+               WHERE launch_id=?4 AND state IN ('running', 'interrupted')"#,
+            params![state, now, failure_cause, launch_id],
+        )?;
+        insert_typed_event_tx(
+            &tx,
+            &run_id,
+            &crate::workflow::events::WorkerAttemptFinishedPayload {
+                launch_id,
+                slice_id,
+                state: state.to_string(),
+                failure_cause: failure_cause.to_string(),
+            },
+            &now,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_run_worker_attempt_ledger(&self, run_id: &str) -> Result<Vec<WorkerAttemptLedger>> {
+        let conn = self.conn()?;
+        status_worker_attempts(&conn, run_id)
+    }
+
     #[allow(dead_code)]
     pub fn list_worker_attempt_ledger(
         &self,
@@ -2706,7 +3331,9 @@ impl Store {
                       finished_at, failure_cause, worker_pid, worker_process_observed_at,
                       worker_last_event_at, worker_last_event_kind,
                       worker_last_semantic_progress_at, worker_last_semantic_progress_summary,
-                      worker_attempt_timeout_seconds, worker_no_output_warning_seconds
+                      worker_attempt_timeout_seconds, worker_no_output_warning_seconds,
+                      result_contract_source, result_contract_schema_version,
+                      result_contract_sha256
                FROM worker_attempt_ledger
                WHERE run_id=?1 AND slice_id=?2
                ORDER BY launch_ordinal ASC, launch_id ASC"#,
@@ -2715,8 +3342,9 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Retains a durable allocation after a crash but marks it unrecoverable;
-    /// resume must allocate a fresh identity rather than reviving this row.
+    /// Retains the immutable allocation and interrupts only its active ledger
+    /// state. Cockpit result/resource authority may still recover that launch;
+    /// otherwise resume allocates a fresh identity after reconciliation.
     #[allow(dead_code)]
     pub fn reconcile_unlaunched_worker_attempts(
         &self,
@@ -2901,6 +3529,178 @@ impl Store {
         self.record_event_kind(run_id, event.kind().clone(), event.payload())
     }
 
+    pub(crate) fn record_replan_evidence_event_once<T: Serialize>(
+        &self,
+        run_id: &str,
+        proposal_id: &str,
+        event: &crate::workflow::events::WorkflowEvent<T>,
+    ) -> Result<bool> {
+        let payload_json = serde_json::to_string(event.payload())?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            r#"SELECT EXISTS(
+                   SELECT 1 FROM events
+                   WHERE run_id=?1 AND type=?2 AND json_valid(payload_json)
+                     AND json_extract(payload_json, '$.proposal_id')=?3
+               )"#,
+            params![run_id, event.kind().as_str(), proposal_id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            tx.commit()?;
+            return Ok(false);
+        }
+        insert_projected_event_tx(
+            &tx,
+            run_id,
+            event.kind().as_str(),
+            &payload_json,
+            &Utc::now().to_rfc3339(),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub(crate) fn load_run_economics(&self, run_id: &str) -> Result<Option<RunEconomics>> {
+        let conn = self.conn()?;
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM run_economics WHERE run_id=?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut economics = payload
+            .map(|payload| {
+                serde_json::from_str::<RunEconomics>(&payload)
+                    .context("decode durable run economics")
+            })
+            .transpose()?;
+        if let Some(economics) = economics.as_mut() {
+            let attempts: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(attempts), 0) FROM verification_resume_budget WHERE run_id=?1",
+                params![run_id],
+                |row| row.get(0),
+            )?;
+            economics.verification_resume_attempts = attempts.max(0) as usize;
+        }
+        Ok(economics)
+    }
+
+    pub(crate) fn store_run_economics(&self, run_id: &str, economics: &RunEconomics) -> Result<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let attempts: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(attempts), 0) FROM verification_resume_budget WHERE run_id=?1",
+            params![run_id],
+            |row| row.get(0),
+        )?;
+        let mut economics = economics.clone();
+        economics.verification_resume_attempts = attempts.max(0) as usize;
+        tx.execute(
+            r#"INSERT INTO run_economics (run_id, payload_json, updated_at)
+               VALUES (?1, ?2, ?3)
+               ON CONFLICT(run_id) DO UPDATE SET
+                 payload_json=excluded.payload_json,
+                 updated_at=excluded.updated_at"#,
+            params![
+                run_id,
+                serde_json::to_string(&economics)?,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn claim_verification_resume_attempt(
+        &self,
+        run_id: &str,
+        slice_id: &str,
+        maximum: usize,
+    ) -> Result<Option<usize>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                r#"SELECT attempts FROM verification_resume_budget
+                   WHERE run_id=?1 AND slice_id=?2"#,
+                params![run_id, slice_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        let used = if let Some(existing) = existing {
+            existing.max(0) as usize
+        } else {
+            let prior: i64 = tx.query_row(
+                r#"SELECT COUNT(*) FROM events
+                   WHERE run_id=?1 AND type=?2
+                     AND json_extract(
+                           CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END,
+                           '$.kind'
+                         )='verification_resume_started'
+                     AND json_extract(
+                           CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END,
+                           '$.slice_id'
+                         )=?3"#,
+                params![run_id, crate::workflow::events::RUN_INCIDENT, slice_id],
+                |row| row.get(0),
+            )?;
+            let prior = prior.max(0) as usize;
+            tx.execute(
+                r#"INSERT INTO verification_resume_budget
+                   (run_id, slice_id, attempts, updated_at) VALUES (?1, ?2, ?3, ?4)"#,
+                params![run_id, slice_id, prior as i64, Utc::now().to_rfc3339()],
+            )?;
+            prior
+        };
+        if used >= maximum {
+            persist_verification_resume_economics_tx(&tx, run_id)?;
+            tx.commit()?;
+            return Ok(None);
+        }
+        let ordinal = used + 1;
+        tx.execute(
+            r#"UPDATE verification_resume_budget
+               SET attempts=?3, updated_at=?4
+               WHERE run_id=?1 AND slice_id=?2"#,
+            params![run_id, slice_id, ordinal as i64, Utc::now().to_rfc3339()],
+        )?;
+        persist_verification_resume_economics_tx(&tx, run_id)?;
+        tx.commit()?;
+        Ok(Some(ordinal))
+    }
+
+    pub(crate) fn verification_resume_attempts_for_slice(
+        &self,
+        run_id: &str,
+        slice_id: &str,
+    ) -> Result<usize> {
+        let conn = self.conn()?;
+        let attempts = conn
+            .query_row(
+                r#"SELECT attempts FROM verification_resume_budget
+                   WHERE run_id=?1 AND slice_id=?2"#,
+                params![run_id, slice_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        Ok(attempts.max(0) as usize)
+    }
+
+    pub(crate) fn verification_resume_attempts_total(&self, run_id: &str) -> Result<usize> {
+        let conn = self.conn()?;
+        let total: i64 = conn.query_row(
+            r#"SELECT COALESCE(SUM(attempts), 0)
+               FROM verification_resume_budget WHERE run_id=?1"#,
+            params![run_id],
+            |row| row.get(0),
+        )?;
+        Ok(total.max(0) as usize)
+    }
+
     fn record_event_kind<T: Serialize>(
         &self,
         run_id: &str,
@@ -2908,11 +3708,16 @@ impl Store {
         payload: &T,
     ) -> Result<()> {
         let payload_json = serde_json::to_string(payload)?;
-        let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO events (run_id, type, payload_json, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![run_id, kind.as_str(), payload_json, Utc::now().to_rfc3339()],
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        insert_projected_event_tx(
+            &tx,
+            run_id,
+            kind.as_str(),
+            &payload_json,
+            &Utc::now().to_rfc3339(),
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3705,6 +4510,91 @@ impl Store {
                 proposal.updated_at.to_rfc3339(),
             ],
         )?;
+        Ok(proposal)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_replan_proposal_once(
+        &self,
+        run_id: &str,
+        proposal_id: &str,
+        source: ReplanProposalSource,
+        trigger_finding_ids: Vec<String>,
+        evidence: Vec<ReplanEvidenceLink>,
+        proposed_changes: Vec<ReplanProposedChange>,
+        risk: &str,
+    ) -> Result<ReplanProposal> {
+        if proposal_id.trim().is_empty() {
+            anyhow::bail!("idempotent replan proposal id is required");
+        }
+        if source.kind.trim().is_empty() {
+            anyhow::bail!("replan proposal source kind is required");
+        }
+        if proposed_changes.is_empty() {
+            anyhow::bail!("replan proposal requires at least one proposed change");
+        }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let run_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1)",
+            params![run_id],
+            |row| row.get(0),
+        )?;
+        if !run_exists {
+            anyhow::bail!("run {run_id:?} not found");
+        }
+        let normalized_risk = if risk.trim().is_empty() {
+            "operator_review"
+        } else {
+            risk.trim()
+        };
+        let now = Utc::now();
+        tx.execute(
+            r#"INSERT OR IGNORE INTO replan_proposals
+               (id, run_id, state, source_json, trigger_finding_ids_json, evidence_json,
+                proposed_changes_json, risk, decision_json, created_at, updated_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10)"#,
+            params![
+                proposal_id.trim(),
+                run_id,
+                ReplanProposalState::Pending.as_str(),
+                serde_json::to_string(&source)?,
+                serde_json::to_string(&trigger_finding_ids)?,
+                serde_json::to_string(&evidence)?,
+                serde_json::to_string(&proposed_changes)?,
+                normalized_risk,
+                now.to_rfc3339(),
+                now.to_rfc3339(),
+            ],
+        )?;
+        let proposal =
+            replan_proposal_by_id(&tx, run_id, proposal_id.trim())?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "idempotent replan proposal id {:?} is already owned by another run",
+                    proposal_id.trim()
+                )
+            })?;
+        let expected = serde_json::to_value((
+            &source,
+            &trigger_finding_ids,
+            &evidence,
+            &proposed_changes,
+            normalized_risk,
+        ))?;
+        let actual = serde_json::to_value((
+            &proposal.source,
+            &proposal.trigger_finding_ids,
+            &proposal.evidence,
+            &proposal.proposed_changes,
+            proposal.risk.as_str(),
+        ))?;
+        if actual != expected {
+            anyhow::bail!(
+                "idempotent replan proposal {:?} conflicts with its durable payload",
+                proposal_id.trim()
+            );
+        }
+        tx.commit()?;
         Ok(proposal)
     }
 
@@ -4760,6 +5650,44 @@ impl Store {
         Ok(events)
     }
 
+    pub(crate) fn list_cockpit_worker_resources(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<CockpitWorkerResourceRecord>> {
+        let conn = self.conn()?;
+        let mut statement = conn.prepare(
+            r#"SELECT run_id, slice_id, attempt, launch_id, launch_stem, launch_identity,
+                      resource_kind, resource_identity, result_path, source_of_truth,
+                      start_outcome, pane_id, agent_name, worker_slot_name, terminal_state
+               FROM cockpit_worker_resources
+               WHERE run_id=?1
+               ORDER BY launch_identity ASC"#,
+        )?;
+        let rows = statement.query_map(params![run_id], |row| {
+            let attempt = row.get::<_, i64>(2)?;
+            let launch_identity = row.get::<_, i64>(5)?;
+            Ok(CockpitWorkerResourceRecord {
+                run_id: row.get(0)?,
+                slice_id: row.get(1)?,
+                attempt: usize::try_from(attempt).unwrap_or_default(),
+                launch_id: row.get(3)?,
+                launch_stem: row.get(4)?,
+                launch_identity: usize::try_from(launch_identity).unwrap_or_default(),
+                resource_kind: row.get(6)?,
+                resource_identity: row.get(7)?,
+                result_path: row.get(8)?,
+                source_of_truth: row.get(9)?,
+                start_outcome: row.get(10)?,
+                pane_id: row.get(11)?,
+                agent_name: row.get(12)?,
+                worker_slot_name: row.get(13)?,
+                terminal_state: row.get(14)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
     pub fn active_runs(&self) -> Result<Vec<Run>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
@@ -4938,22 +5866,41 @@ fn insert_run_launch_intent_tx(conn: &Connection, intent: &RunLaunchIntent) -> R
     Ok(())
 }
 
+fn insert_projected_event_tx(
+    conn: &Connection,
+    run_id: &str,
+    typ: &str,
+    payload_json: &str,
+    created_at: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO events (run_id, type, payload_json, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![run_id, typ, payload_json, created_at],
+    )?;
+    let event_id = conn.last_insert_rowid();
+    project_cockpit_resource_event(conn, event_id, run_id, typ, payload_json)?;
+    conn.execute(
+        r#"UPDATE cockpit_resource_projection
+           SET last_event_id=MAX(last_event_id, ?1)
+           WHERE singleton=1"#,
+        params![event_id],
+    )?;
+    Ok(())
+}
+
 fn insert_event_tx<T: Serialize>(
     conn: &Connection,
     run_id: &str,
     event: &crate::workflow::events::WorkflowEvent<T>,
     created_at: &str,
 ) -> Result<()> {
-    conn.execute(
-        "INSERT INTO events (run_id, type, payload_json, created_at) VALUES (?1, ?2, ?3, ?4)",
-        params![
-            run_id,
-            event.kind().as_str(),
-            serde_json::to_string(event.payload())?,
-            created_at
-        ],
-    )?;
-    Ok(())
+    insert_projected_event_tx(
+        conn,
+        run_id,
+        event.kind().as_str(),
+        &serde_json::to_string(event.payload())?,
+        created_at,
+    )
 }
 
 fn insert_typed_event_tx<T>(
@@ -4965,16 +5912,13 @@ fn insert_typed_event_tx<T>(
 where
     T: Serialize + crate::workflow::events::TypedEventPayload,
 {
-    conn.execute(
-        "INSERT INTO events (run_id, type, payload_json, created_at) VALUES (?1, ?2, ?3, ?4)",
-        params![
-            run_id,
-            T::event_kind().as_str(),
-            serde_json::to_string(payload)?,
-            created_at
-        ],
-    )?;
-    Ok(())
+    insert_projected_event_tx(
+        conn,
+        run_id,
+        T::event_kind().as_str(),
+        &serde_json::to_string(payload)?,
+        created_at,
+    )
 }
 
 fn active_run_for_repo_conn(
@@ -5579,7 +6523,9 @@ fn status_worker_attempts(conn: &Connection, run_id: &str) -> Result<Vec<WorkerA
                   finished_at, failure_cause, worker_pid, worker_process_observed_at,
                   worker_last_event_at, worker_last_event_kind,
                   worker_last_semantic_progress_at, worker_last_semantic_progress_summary,
-                  worker_attempt_timeout_seconds, worker_no_output_warning_seconds
+                  worker_attempt_timeout_seconds, worker_no_output_warning_seconds,
+                  result_contract_source, result_contract_schema_version,
+                  result_contract_sha256
            FROM worker_attempt_ledger
            WHERE run_id=?1
            ORDER BY launch_id ASC"#,
@@ -6106,6 +7052,28 @@ fn project_awaiting_operator_progress(
     Ok(())
 }
 
+fn query_worker_attempt_ledger(
+    conn: &Connection,
+    launch_id: i64,
+) -> Result<Option<WorkerAttemptLedger>> {
+    conn.query_row(
+        r#"SELECT run_id, slice_id, launch_id, launch_ordinal, execution_epoch,
+                  worker_retry_ordinal, repair_ordinal, envelope_retry_ordinal, kind,
+                  state, branch, worktree, output_stem, created_at, launched_at,
+                  finished_at, failure_cause, worker_pid, worker_process_observed_at,
+                  worker_last_event_at, worker_last_event_kind,
+                  worker_last_semantic_progress_at, worker_last_semantic_progress_summary,
+                  worker_attempt_timeout_seconds, worker_no_output_warning_seconds,
+                  result_contract_source, result_contract_schema_version,
+                  result_contract_sha256
+           FROM worker_attempt_ledger WHERE launch_id=?1"#,
+        params![launch_id],
+        worker_attempt_ledger_from_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 fn worker_attempt_ledger_from_row(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<WorkerAttemptLedger> {
@@ -6183,6 +7151,9 @@ fn worker_attempt_ledger_from_row(
         launched_at,
         finished_at: parse_optional_time(finished_at_text)?,
         failure_cause: row.get(16)?,
+        result_contract_source: row.get(25)?,
+        result_contract_schema_version: row.get::<_, i64>(26)?.max(0) as usize,
+        result_contract_sha256: row.get(27)?,
         activity: activity.transpose()?,
     })
 }
@@ -6616,6 +7587,7 @@ mod tests {
     use super::*;
     use crate::pi_contract::TOOL_EXECUTION_END_EVENT_TYPE;
     use chrono::Duration as ChronoDuration;
+    use std::sync::Arc;
 
     fn run(id: &str, repo_path: &str, status: RunStatus, started_at: DateTime<Utc>) -> Run {
         Run {
@@ -6631,6 +7603,56 @@ mod tests {
             started_at,
             updated_at: started_at,
         }
+    }
+
+    #[test]
+    fn stale_economics_writer_cannot_roll_back_transactional_verification_claim() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path().join("state.sqlite3"))?;
+        let run = run(
+            "verification-claim-economics-race",
+            "/repo",
+            RunStatus::Running,
+            Utc::now(),
+        );
+        store.insert_run(&run)?;
+        let stale = RunEconomics {
+            repair_policy: "targeted".to_string(),
+            command_execution_count: 7,
+            verification_resume_attempts: 0,
+            ..RunEconomics::default()
+        };
+        store.store_run_economics(&run.id, &stale)?;
+
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let claim_store = store.clone();
+        let claim_run_id = run.id.clone();
+        let claim_barrier = Arc::clone(&barrier);
+        let claim = std::thread::spawn(move || -> Result<()> {
+            claim_barrier.wait();
+            assert_eq!(
+                claim_store.claim_verification_resume_attempt(&claim_run_id, "slice-001", 3)?,
+                Some(1)
+            );
+            Ok(())
+        });
+        let writer_store = store.clone();
+        let writer_run_id = run.id.clone();
+        let writer_barrier = Arc::clone(&barrier);
+        let writer = std::thread::spawn(move || -> Result<()> {
+            writer_barrier.wait();
+            writer_store.store_run_economics(&writer_run_id, &stale)
+        });
+        barrier.wait();
+        claim.join().expect("claim thread panicked")?;
+        writer.join().expect("writer thread panicked")?;
+
+        let economics = store
+            .load_run_economics(&run.id)?
+            .expect("durable economics");
+        assert_eq!(economics.verification_resume_attempts, 1);
+        assert_eq!(economics.command_execution_count, 7);
+        Ok(())
     }
 
     #[test]
@@ -6658,6 +7680,417 @@ mod tests {
         assert_eq!(
             crate::workflow::events::EventKind::from(event.typ.as_str()),
             crate::workflow::events::EventKind::Unknown("future_legacy_event".to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_authority_migration_and_projection_rebuild_rollback_together() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = temp.path().join("state.sqlite3");
+        let store = Store::open(&db)?;
+        let run = run(
+            "atomic-startup-migration",
+            "/repo",
+            RunStatus::Running,
+            Utc::now(),
+        );
+        store.insert_run(&run)?;
+        let launch = store.allocate_worker_attempt(
+            &run.id,
+            "slice-001",
+            1,
+            1,
+            0,
+            0,
+            "worker",
+            Path::new("/tmp/atomic-startup-migration"),
+        )?;
+        let conn = store.conn()?;
+        conn.execute(
+            "UPDATE worker_attempt_ledger
+             SET result_contract_source='', result_contract_schema_version=0,
+                 result_contract_sha256=''
+             WHERE launch_id=?1",
+            params![launch.launch_id],
+        )?;
+        conn.execute(
+            "DELETE FROM state_migrations WHERE name='worker_result_contract_v2'",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE cockpit_resource_projection
+             SET projection_version=2, last_event_id=0 WHERE singleton=1",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO events (run_id, type, payload_json, created_at)
+             VALUES (?1, 'cockpit_worker_start_intent', '{', ?2)",
+            params![&run.id, Utc::now().to_rfc3339()],
+        )?;
+        let malformed_event_id = conn.last_insert_rowid();
+        drop(conn);
+        drop(store);
+
+        assert!(Store::open(&db).is_err());
+        let conn = Connection::open(&db)?;
+        let source: String = conn.query_row(
+            "SELECT result_contract_source FROM worker_attempt_ledger WHERE launch_id=?1",
+            params![launch.launch_id],
+            |row| row.get(0),
+        )?;
+        let marker_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM state_migrations WHERE name='worker_result_contract_v2'",
+            [],
+            |row| row.get(0),
+        )?;
+        let projection_version: i64 = conn.query_row(
+            "SELECT projection_version FROM cockpit_resource_projection WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(source, "");
+        assert_eq!(marker_count, 0);
+        assert_eq!(projection_version, 2);
+        conn.execute(
+            "DELETE FROM events WHERE id=?1",
+            params![malformed_event_id],
+        )?;
+        drop(conn);
+
+        let reopened = Store::open(&db)?;
+        assert_eq!(
+            reopened.list_worker_attempt_ledger(&run.id, "slice-001")?[0].result_contract_source,
+            "legacy_pre_v2"
+        );
+        let conn = reopened.conn()?;
+        assert_eq!(
+            conn.query_row(
+                "SELECT projection_version FROM cockpit_resource_projection WHERE singleton=1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?,
+            5
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cockpit_projection_rebuild_replays_multiple_bounded_batches() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = temp.path().join("state.sqlite3");
+        let store = Store::open(&db)?;
+        let run = run(
+            "batched-cockpit-rebuild",
+            "/repo",
+            RunStatus::Running,
+            Utc::now(),
+        );
+        store.insert_run(&run)?;
+        store.record_workflow_event(
+            &run.id,
+            &crate::workflow::events::CockpitWorkerStartIntentPayload {
+                adapter: "herdr".to_string(),
+                mode: "tui".to_string(),
+                slice_id: "slice-001".to_string(),
+                attempt: 1,
+                launch_id: Some(91),
+                launch_stem: "slice-001.launch-91".to_string(),
+                launch_identity: 91,
+                source_of_truth: "kd_tui_result_artifact".to_string(),
+                resource_kind: "herdr_agent_name".to_string(),
+                resource_identity: "agent-91".to_string(),
+                result_path: "/tmp/result-91.json".to_string(),
+            },
+        )?;
+        let mut conn = store.conn()?;
+        let tx = conn.transaction()?;
+        for index in 0..1_050 {
+            tx.execute(
+                "INSERT INTO events (run_id, type, payload_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    &run.id,
+                    crate::workflow::events::RUN_INCIDENT,
+                    serde_json::json!({
+                        "kind": "cockpit_worker_reconciliation_attempted",
+                        "index": index
+                    })
+                    .to_string(),
+                    Utc::now().to_rfc3339()
+                ],
+            )?;
+        }
+        tx.commit()?;
+        store.record_workflow_event(
+            &run.id,
+            &crate::workflow::events::CockpitWorkerReadyPayload {
+                slice_id: "slice-001".to_string(),
+                launch_id: Some(91),
+                launch_identity: 91,
+                pane_id: "pane-91".to_string(),
+                worker_slot_name: "worker-3".to_string(),
+                launch_outcome: "Started".to_string(),
+                ..Default::default()
+            },
+        )?;
+        let tx = conn.transaction()?;
+        for index in 0..1_050 {
+            tx.execute(
+                "INSERT INTO events (run_id, type, payload_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    &run.id,
+                    crate::workflow::events::RUN_INCIDENT,
+                    serde_json::json!({
+                        "kind": "cockpit_worker_reconciliation_attempted",
+                        "index": index
+                    })
+                    .to_string(),
+                    Utc::now().to_rfc3339()
+                ],
+            )?;
+        }
+        tx.commit()?;
+        store.record_workflow_event(
+            &run.id,
+            &crate::workflow::events::RunIncidentPayload::warning(
+                "cockpit_worker_result_consumed",
+                "terminal result",
+            )
+            .with_extra("launch_identity", 91),
+        )?;
+        conn.execute("DELETE FROM cockpit_worker_resources", [])?;
+        conn.execute(
+            "UPDATE cockpit_resource_projection
+             SET projection_version=2, last_event_id=0 WHERE singleton=1",
+            [],
+        )?;
+        let max_event_id: i64 =
+            conn.query_row("SELECT MAX(id) FROM events", [], |row| row.get(0))?;
+        drop(conn);
+        drop(store);
+
+        let reopened = Store::open(&db)?;
+        let resources = reopened.list_cockpit_worker_resources(&run.id)?;
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].pane_id, "pane-91");
+        assert_eq!(resources[0].worker_slot_name, "worker-3");
+        assert_eq!(
+            resources[0].terminal_state,
+            "cockpit_worker_result_consumed"
+        );
+        let conn = reopened.conn()?;
+        let projection: (i64, i64) = conn.query_row(
+            "SELECT projection_version, last_event_id
+             FROM cockpit_resource_projection WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(projection, (5, max_event_id));
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_start_intent_preserves_terminal_state_but_new_direct_resource_reopens_phase()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path().join("state.sqlite3"))?;
+        let run = run(
+            "idempotent-cockpit-start-intent",
+            "/repo",
+            RunStatus::Running,
+            Utc::now(),
+        );
+        store.insert_run(&run)?;
+        let start = serde_json::json!({
+            "launch_identity": 41,
+            "slice_id": "slice-001",
+            "attempt": 1,
+            "launch_id": 41,
+            "launch_stem": "slice-001.worker.launch-41",
+            "resource_kind": "wrapper_status_path",
+            "resource_identity": "herdr-status.json",
+            "result_path": "worker-result.json",
+            "source_of_truth": "kd_artifact_files"
+        });
+        store.record_event(
+            &run.id,
+            crate::workflow::events::COCKPIT_WORKER_START_INTENT,
+            &start,
+        )?;
+        store.record_event(
+            &run.id,
+            crate::workflow::events::RUN_INCIDENT,
+            &serde_json::json!({
+                "kind": "cockpit_worker_result_consumed",
+                "launch_identity": 41
+            }),
+        )?;
+        store.record_event(
+            &run.id,
+            crate::workflow::events::COCKPIT_WORKER_START_INTENT,
+            &start,
+        )?;
+        let replayed = &store.list_cockpit_worker_resources(&run.id)?[0];
+        assert_eq!(replayed.terminal_state, "cockpit_worker_result_consumed");
+
+        store.record_event(
+            &run.id,
+            crate::workflow::events::COCKPIT_WORKER_START_INTENT,
+            &serde_json::json!({
+                "launch_identity": 41,
+                "slice_id": "slice-001",
+                "attempt": 1,
+                "launch_id": 41,
+                "launch_stem": "slice-001.worker.launch-41",
+                "resource_kind": "wrapper_status_path",
+                "resource_identity": "direct-status.json",
+                "result_path": "worker-result.json",
+                "source_of_truth": "kd_direct_wrapper_artifacts"
+            }),
+        )?;
+        let direct = &store.list_cockpit_worker_resources(&run.id)?[0];
+        assert!(direct.terminal_state.is_empty());
+        assert_eq!(direct.start_outcome, "StartIntent");
+        assert_eq!(direct.source_of_truth, "kd_direct_wrapper_artifacts");
+        assert_eq!(direct.resource_identity, "direct-status.json");
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_cockpit_resources_with_closed_stale_panes_remain_bounded() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path().join("state.sqlite3"))?;
+        let run = run(
+            "bounded-terminal-cockpit-history",
+            "/repo",
+            RunStatus::Running,
+            Utc::now(),
+        );
+        store.insert_run(&run)?;
+        for launch_identity in 1..=20 {
+            store.record_event(
+                &run.id,
+                crate::workflow::events::COCKPIT_WORKER_START_INTENT,
+                &serde_json::json!({
+                    "launch_identity": launch_identity,
+                    "slice_id": "slice-001",
+                    "attempt": launch_identity,
+                    "resource_kind": "wrapper_status_path",
+                    "resource_identity": format!("status-{launch_identity}.json"),
+                    "result_path": format!("result-{launch_identity}.json")
+                }),
+            )?;
+            store.record_event(
+                &run.id,
+                crate::workflow::events::COCKPIT_WORKER_READY,
+                &serde_json::json!({
+                    "launch_identity": launch_identity,
+                    "slice_id": "slice-001",
+                    "attempt": launch_identity,
+                    "pane_id": format!("pane-{launch_identity}"),
+                    "worker_slot_name": format!("worker-{}", ((launch_identity - 1) % 4) + 1),
+                    "launch_outcome": "Started"
+                }),
+            )?;
+            for kind in [
+                "cockpit_worker_terminal_observed",
+                "cockpit_worker_reconciliation_attempted",
+            ] {
+                store.record_event(
+                    &run.id,
+                    crate::workflow::events::RUN_INCIDENT,
+                    &serde_json::json!({
+                        "kind": kind,
+                        "launch_identity": launch_identity
+                    }),
+                )?;
+            }
+        }
+        let resources = store.list_cockpit_worker_resources(&run.id)?;
+        assert_eq!(resources.len(), 16);
+        assert!(resources.iter().all(|resource| resource.pane_id.is_empty()));
+        assert!(
+            resources
+                .iter()
+                .all(|resource| !resource.terminal_state.is_empty())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verification_resume_budget_initializes_with_bounded_sql_history_aggregation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = temp.path().join("state.sqlite3");
+        let store = Store::open(&db)?;
+        let run = run(
+            "resume-history-sql",
+            "/repo",
+            RunStatus::Running,
+            Utc::now(),
+        );
+        store.insert_run(&run)?;
+        let mut conn = store.conn()?;
+        let tx = conn.transaction()?;
+        for index in 0..2_500 {
+            tx.execute(
+                "INSERT INTO events (run_id, type, payload_json, created_at)
+                 VALUES (?1, 'progress', ?2, ?3)",
+                params![
+                    &run.id,
+                    serde_json::json!({"noise": index}).to_string(),
+                    Utc::now().to_rfc3339()
+                ],
+            )?;
+        }
+        for slice_id in ["slice-001", "slice-001", "slice-other"] {
+            tx.execute(
+                "INSERT INTO events (run_id, type, payload_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    &run.id,
+                    crate::workflow::events::RUN_INCIDENT,
+                    serde_json::json!({
+                        "kind": "verification_resume_started",
+                        "slice_id": slice_id
+                    })
+                    .to_string(),
+                    Utc::now().to_rfc3339()
+                ],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO events (run_id, type, payload_json, created_at)
+             VALUES (?1, ?2, '{', ?3)",
+            params![
+                &run.id,
+                crate::workflow::events::RUN_INCIDENT,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        tx.commit()?;
+        drop(conn);
+
+        assert_eq!(
+            store.claim_verification_resume_attempt(&run.id, "slice-001", 3)?,
+            Some(3)
+        );
+        assert_eq!(
+            store.claim_verification_resume_attempt(&run.id, "slice-001", 3)?,
+            None
+        );
+        assert_eq!(
+            store.verification_resume_attempts_for_slice(&run.id, "slice-001")?,
+            3
+        );
+        assert_eq!(store.verification_resume_attempts_total(&run.id)?, 3);
+        assert_eq!(
+            store
+                .load_run_economics(&run.id)?
+                .expect("claim initializes durable economics")
+                .verification_resume_attempts,
+            3
         );
         Ok(())
     }

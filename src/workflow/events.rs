@@ -14,6 +14,7 @@ pub(crate) const ATTENTION_FOCUS_SENT: &str = "attention_focus_sent";
 pub(crate) const ATTENTION_NOTIFICATION_SENT: &str = "attention_notification_sent";
 pub(crate) const CHECKPOINT_WRITTEN: &str = "checkpoint_written";
 pub(crate) const COCKPIT_READY: &str = "cockpit_ready";
+pub(crate) const COCKPIT_WORKER_START_INTENT: &str = "cockpit_worker_start_intent";
 pub(crate) const COCKPIT_WORKER_READY: &str = "cockpit_worker_ready";
 pub(crate) const FRONTIER_AUTO_ACCEPT_RECORDED: &str = "frontier_auto_accept_recorded";
 pub(crate) const FRONTIER_CLASSIFIED: &str = "frontier_classified";
@@ -103,6 +104,7 @@ pub(crate) enum EventKind {
     AttentionNotificationSent,
     CheckpointWritten,
     CockpitReady,
+    CockpitWorkerStartIntent,
     CockpitWorkerReady,
     FrontierAutoAcceptRecorded,
     FrontierClassified,
@@ -191,6 +193,7 @@ impl EventKind {
             Self::AttentionNotificationSent => ATTENTION_NOTIFICATION_SENT,
             Self::CheckpointWritten => CHECKPOINT_WRITTEN,
             Self::CockpitReady => COCKPIT_READY,
+            Self::CockpitWorkerStartIntent => COCKPIT_WORKER_START_INTENT,
             Self::CockpitWorkerReady => COCKPIT_WORKER_READY,
             Self::FrontierAutoAcceptRecorded => FRONTIER_AUTO_ACCEPT_RECORDED,
             Self::FrontierClassified => FRONTIER_CLASSIFIED,
@@ -283,6 +286,7 @@ impl From<&str> for EventKind {
             ATTENTION_NOTIFICATION_SENT => Self::AttentionNotificationSent,
             CHECKPOINT_WRITTEN => Self::CheckpointWritten,
             COCKPIT_READY => Self::CockpitReady,
+            COCKPIT_WORKER_START_INTENT => Self::CockpitWorkerStartIntent,
             COCKPIT_WORKER_READY => Self::CockpitWorkerReady,
             FRONTIER_AUTO_ACCEPT_RECORDED => Self::FrontierAutoAcceptRecorded,
             FRONTIER_CLASSIFIED => Self::FrontierClassified,
@@ -977,6 +981,23 @@ pub(crate) struct CockpitReadyPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub(crate) struct CockpitWorkerStartIntentPayload {
+    pub adapter: String,
+    pub mode: String,
+    pub slice_id: String,
+    pub attempt: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_id: Option<i64>,
+    pub launch_stem: String,
+    pub launch_identity: usize,
+    pub source_of_truth: String,
+    pub resource_kind: String,
+    pub resource_identity: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub result_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct CockpitWorkerReadyPayload {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub adapter: String,
@@ -1016,6 +1037,10 @@ pub(crate) struct CockpitWorkerReadyPayload {
     pub worker_region: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_of_truth: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub launch_outcome: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl CockpitWorkerReadyPayload {
@@ -1038,6 +1063,18 @@ impl CockpitWorkerReadyPayload {
             worker_slot_index: usize_field(value, "worker_slot_index"),
             worker_region: text_field(value, &["worker_region"]).unwrap_or_default(),
             source_of_truth: text_field(value, &["source_of_truth"]).unwrap_or_default(),
+            launch_outcome: text_field(value, &["launch_outcome"]).unwrap_or_default(),
+            warnings: value
+                .get("warnings")
+                .and_then(Value::as_array)
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
         });
         if payload.adapter.trim().is_empty() {
             payload.adapter = "cockpit".to_string();
@@ -1204,6 +1241,12 @@ pub(crate) struct WorkerEnvelopeRetrySucceededPayload {
     pub output_path: String,
     pub previous_invalid_output: String,
     pub disposition: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolved_failure_kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolved_failure_summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_secondary_failures: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1785,6 +1828,10 @@ impl_typed_event_payload!(RunCancelRequestedPayload, EventKind::RunCancelRequest
 impl_typed_event_payload!(RunCancelledPayload, EventKind::RunCancelled);
 impl_typed_event_payload!(RunCompletedPayload, EventKind::RunCompleted);
 impl_typed_event_payload!(CockpitReadyPayload, EventKind::CockpitReady);
+impl_typed_event_payload!(
+    CockpitWorkerStartIntentPayload,
+    EventKind::CockpitWorkerStartIntent
+);
 impl_typed_event_payload!(CockpitWorkerReadyPayload, EventKind::CockpitWorkerReady);
 impl_typed_event_payload!(SliceStartedPayload, EventKind::SliceStarted);
 impl_typed_event_payload!(

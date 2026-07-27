@@ -113,7 +113,7 @@ test('shared v1 fixtures cover the complete Rust/Node contract surface', async (
 	], 'repair result');
 	assert.deepEqual(contract.repair_result, {
 		changed_files: ['src/domain.rs'],
-		status: 'complete',
+		status: 'fixed',
 		summary: 'Shared repair contract fixture completed.',
 		tests_run: ['cargo test --all-targets'],
 	});

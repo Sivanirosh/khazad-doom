@@ -1,11 +1,12 @@
 # Project Memory: Khazad-Doom
 
-Scope: `/home/sivanirosh/git_repos/khazad-doom`, the Rust CLI/daemon and Pi package that enforce bounded, observable agentic coding workflows.
+Khazad-Doom is a local Rust CLI/per-user daemon plus Pi package for bounded, observable agentic coding. Scope: `/home/sivanirosh/git_repos/khazad-doom`.
 
-Current direction:
-- Use JSON Issue Slices as the atomic worker contract: explicit scope, acceptance, verification, dependencies, and `must_ask_if` stop rules.
-- Keep the daemon as workflow owner: state, scheduling, worktrees, cancellation, progress, checkpoints, verification, repair, incidents, economics, and handoff artifacts.
-- Treat worker execution as Pi-native: Pi is the sole real worker harness, and `fake` exists only as a deterministic test seam.
-- Keep daemon state and CLI status surfaces harness-neutral JSON; Pi skills/extensions adapt over daemon state and should surface progress/attention ambiently without owning workflow state or cancellation.
-- Optimize for YAGNI, runtime economy, and evidence-driven handoff readiness rather than heavyweight agent-team/process machinery.
-- Keep repo-local project memory here. Home-level `/home/sivanirosh/.pi/memory` is for Pi/global tooling only.
+## Product boundary
+
+- JSON Issue Slices are the atomic authorization contract: goal, acceptance, verification, literal repo-relative areas, dependencies, and `must_ask_if`.
+- The daemon owns workflow truth: admission, scheduling, launches, worktrees, decisions, verification, integration, publication, recovery, incidents, economics, and handoff.
+- Pi is the sole real worker harness; `fake` is only a deterministic test seam.
+- Daemon state and CLI JSON remain harness-neutral. Pi and Herdr adapt or display that state but never become correctness evidence.
+- Optimize for YAGNI, runtime economy, deep seams, and evidence-driven handoff readiness.
+- Project memory belongs in this repo-local `.pi/memory`; home-level memory is only for Pi/global tooling.

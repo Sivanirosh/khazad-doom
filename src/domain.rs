@@ -348,6 +348,18 @@ impl WorkflowConfig {
                 MAX_WORKER_TERMINATION_GRACE_SECONDS
             );
         }
+        for (index, command) in self.worktree_setup.iter().enumerate() {
+            command
+                .validate()
+                .map_err(|err| anyhow::anyhow!("worktree_setup[{index}]: {err}"))?;
+        }
+        for (profile_name, profile) in &self.verify_profiles {
+            for (index, command) in profile.commands.iter().enumerate() {
+                command.validate().map_err(|err| {
+                    anyhow::anyhow!("verify_profiles.{profile_name}.commands[{index}]: {err}")
+                })?;
+            }
+        }
         Ok(())
     }
 }
@@ -524,13 +536,44 @@ pub struct VerifyProfile {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct VerifyCommand {
+    /// Opaque compatibility command executed through `sh -c`. Exactly one of
+    /// `command` or `executable` must be set.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
+    /// Explicit executable for shell-free verification. `args` are passed as
+    /// literal argv entries without interpolation or descendant inference.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub executable: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub timeout_seconds: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cwd: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+}
+
+impl VerifyCommand {
+    pub fn is_structured(&self) -> bool {
+        !self.executable.trim().is_empty()
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.executable.trim().is_empty() && !self.args.is_empty() {
+            anyhow::bail!("args require executable and are invalid with opaque command")
+        }
+        match (
+            self.command.trim().is_empty(),
+            self.executable.trim().is_empty(),
+        ) {
+            (false, true) | (true, false) => Ok(()),
+            (true, true) => anyhow::bail!("command or executable is required"),
+            (false, false) => {
+                anyhow::bail!("command and executable are mutually exclusive")
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1486,6 +1529,133 @@ impl FollowupSliceDraft {
     }
 }
 
+/// Strict worker/repair wire projection for acceptance evidence. The persisted
+/// domain type remains backward-compatible with legacy string evidence; new Pi
+/// envelopes must use the versioned object shape.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptanceEvidenceWire {
+    pub criterion: String,
+    pub status: String,
+    pub evidence: String,
+}
+
+impl From<AcceptanceEvidenceWire> for AcceptanceEvidence {
+    fn from(value: AcceptanceEvidenceWire) -> Self {
+        Self {
+            criterion: value.criterion,
+            status: value.status,
+            evidence: value.evidence,
+        }
+    }
+}
+
+fn deserialize_present_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FindingWire {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub severity: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
+    pub line: Option<i64>,
+    pub description: String,
+}
+
+impl From<FindingWire> for Finding {
+    fn from(value: FindingWire) -> Self {
+        Self {
+            id: value.id,
+            severity: value.severity,
+            action: value.action,
+            file: value.file,
+            line: value.line.unwrap_or_default(),
+            description: value.description,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FindingDispositionWire {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub finding_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
+    pub finding_index: Option<usize>,
+    pub disposition: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub replan_proposal_id: String,
+    pub rationale: String,
+}
+
+impl From<FindingDispositionWire> for FindingDisposition {
+    fn from(value: FindingDispositionWire) -> Self {
+        Self {
+            finding_id: value.finding_id,
+            finding_index: value.finding_index.unwrap_or_default(),
+            disposition: value.disposition,
+            replan_proposal_id: value.replan_proposal_id,
+            rationale: value.rationale,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FollowupSliceDraftWire {
+    pub id: String,
+    pub title: String,
+    pub goal: String,
+    pub areas: Vec<String>,
+    pub acceptance: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_non_null"
+    )]
+    pub verify_profile: Option<String>,
+    pub depends_on: Vec<String>,
+    pub must_ask_if: Vec<String>,
+    pub rationale: String,
+}
+
+impl From<FollowupSliceDraftWire> for FollowupSliceDraft {
+    fn from(value: FollowupSliceDraftWire) -> Self {
+        Self {
+            id: value.id,
+            title: value.title,
+            goal: value.goal,
+            areas: value.areas,
+            acceptance: value.acceptance,
+            verify: value.verify,
+            verify_profile: value.verify_profile.unwrap_or_default(),
+            depends_on: value.depends_on,
+            must_ask_if: value.must_ask_if,
+            rationale: value.rationale,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerResultWire {
@@ -1501,14 +1671,13 @@ pub struct WorkerResultWire {
     pub public_interfaces_changed: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests_run: Vec<String>,
+    pub acceptance_status: Vec<AcceptanceEvidenceWire>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub acceptance_status: Vec<AcceptanceEvidence>,
+    pub findings: Vec<FindingWire>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub findings: Vec<Finding>,
+    pub finding_dispositions: Vec<FindingDispositionWire>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub finding_dispositions: Vec<FindingDisposition>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub candidate_followup_slices: Vec<FollowupSliceDraft>,
+    pub candidate_followup_slices: Vec<FollowupSliceDraftWire>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assumptions: Vec<String>,
 }
@@ -1533,10 +1702,18 @@ impl WorkerResultWire {
             changed_files: self.changed_files,
             public_interfaces_changed: self.public_interfaces_changed,
             tests_run: self.tests_run,
-            acceptance_status: self.acceptance_status,
-            findings: self.findings,
-            finding_dispositions: self.finding_dispositions,
-            candidate_followup_slices: self.candidate_followup_slices,
+            acceptance_status: self.acceptance_status.into_iter().map(Into::into).collect(),
+            findings: self.findings.into_iter().map(Into::into).collect(),
+            finding_dispositions: self
+                .finding_dispositions
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            candidate_followup_slices: self
+                .candidate_followup_slices
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             assumptions: self.assumptions,
         }
     }
@@ -1644,11 +1821,11 @@ pub struct RepairResultWire {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests_run: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub findings: Vec<Finding>,
+    pub findings: Vec<FindingWire>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub finding_dispositions: Vec<FindingDisposition>,
+    pub finding_dispositions: Vec<FindingDispositionWire>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub candidate_followup_slices: Vec<FollowupSliceDraft>,
+    pub candidate_followup_slices: Vec<FollowupSliceDraftWire>,
 }
 
 #[derive(Debug, Clone)]
@@ -1669,9 +1846,17 @@ impl RepairResultWire {
             commit_sha: self.commit_sha,
             changed_files: self.changed_files,
             tests_run: self.tests_run,
-            findings: self.findings,
-            finding_dispositions: self.finding_dispositions,
-            candidate_followup_slices: self.candidate_followup_slices,
+            findings: self.findings.into_iter().map(Into::into).collect(),
+            finding_dispositions: self
+                .finding_dispositions
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            candidate_followup_slices: self
+                .candidate_followup_slices
+                .into_iter()
+                .map(Into::into)
+                .collect(),
         }
     }
 }
@@ -1745,6 +1930,26 @@ pub struct VerificationWorkspaceEvidence {
     pub evidence_error: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ExecutableProvenance {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub entrypoint_token: String,
+    /// Path selected by explicit path or PATH lookup. This retains the lexical
+    /// `/snap/bin` boundary even when the entrypoint itself is a symlink.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolved_path: String,
+    /// Canonical symlink target when resolution succeeds.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub canonical_path: String,
+    /// Unix execute-bit observation for the resolved entrypoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_executable: Option<bool>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub coverage: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub supervisor: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GateCommandResult {
     pub command: String,
@@ -1765,6 +1970,8 @@ pub struct GateCommandResult {
     pub skip_reason: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub failure_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<ExecutableProvenance>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub output_total_bytes: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
@@ -1977,8 +2184,26 @@ pub struct RunEconomics {
     pub repair_policy: String,
     pub gate_fail_fast: bool,
     pub worker_max_attempts: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub worker_envelope_max_attempts: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub slice_repair_max_attempts: usize,
     pub repair_max_attempts: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub verification_resume_max_attempts: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub implementation_attempts: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub worker_envelope_attempts: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub slice_repair_attempts: usize,
     pub repair_attempts: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub transport_attempts: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub operator_blocks: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub verification_resume_attempts: usize,
     pub agent_call_count: usize,
     pub command_execution_count: usize,
     pub duplicate_command_count: usize,
@@ -2091,6 +2316,12 @@ pub struct WorkerAttemptLedger {
     pub finished_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub failure_cause: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub result_contract_source: String,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub result_contract_schema_version: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub result_contract_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<WorkerAttemptProgress>,
 }
@@ -2174,6 +2405,40 @@ pub struct RunIncident {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCauseState {
+    Active,
+    Resolved,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCauseRole {
+    Primary,
+    Secondary,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct WorkflowFailureCause {
+    pub state: FailureCauseState,
+    pub role: FailureCauseRole,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phase: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolution_owner: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub event_id: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TerminalReason {
     pub kind: String,
@@ -2189,6 +2454,12 @@ pub struct TerminalReason {
     pub disposition: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operator_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_cause: Option<WorkflowFailureCause>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_causes: Vec<WorkflowFailureCause>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_causes: Vec<WorkflowFailureCause>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -3127,6 +3398,49 @@ mod compatibility_tests {
     }
 
     #[test]
+    fn verify_command_rejects_ambiguous_or_ignored_arguments() {
+        assert!(
+            VerifyCommand {
+                command: "cargo test".to_string(),
+                args: vec!["--ignored".to_string()],
+                ..VerifyCommand::default()
+            }
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("args require executable")
+        );
+        assert!(
+            VerifyCommand {
+                command: "cargo test".to_string(),
+                executable: "cargo".to_string(),
+                ..VerifyCommand::default()
+            }
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("mutually exclusive")
+        );
+        assert!(
+            VerifyCommand {
+                args: vec!["test".to_string()],
+                ..VerifyCommand::default()
+            }
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("args require executable")
+        );
+        VerifyCommand {
+            executable: "cargo".to_string(),
+            args: vec!["test".to_string()],
+            ..VerifyCommand::default()
+        }
+        .validate()
+        .unwrap();
+    }
+
+    #[test]
     fn provenance_migration_is_lossless_and_serializes_explicitly() {
         let provenance = SliceProvenance {
             parent_slice_id: "slice-parent".to_string(),
@@ -3217,7 +3531,7 @@ mod contract_fixture_tests {
             summary: "Shared worker contract fixture completed.".to_string(),
             changed_files: vec!["src/domain.rs".to_string()],
             tests_run: vec!["cargo test --all-targets".to_string()],
-            acceptance_status: vec![AcceptanceEvidence {
+            acceptance_status: vec![AcceptanceEvidenceWire {
                 criterion: "Rust and Node consume one fixture.".to_string(),
                 status: "satisfied".to_string(),
                 evidence: FIXTURE_PATH.to_string(),
@@ -3228,7 +3542,7 @@ mod contract_fixture_tests {
 
     fn repair_result_wire() -> RepairResultWire {
         RepairResultWire {
-            status: "complete".to_string(),
+            status: "fixed".to_string(),
             summary: "Shared repair contract fixture completed.".to_string(),
             changed_files: vec!["src/domain.rs".to_string()],
             tests_run: vec!["cargo test --all-targets".to_string()],

@@ -560,7 +560,7 @@ fn pi_contract_preflight_records_profile_launch_and_contract_black_box() -> Test
 }
 
 #[test]
-fn ask_operator_answer_timeout_unavailable_and_restart_black_box() -> TestResult {
+fn ask_operator_answer_timeout_unavailable_and_exact_once_restart_black_box() -> TestResult {
     let bin = binary_path();
     let fake_bin = tempfile::tempdir()?;
     let fake_pi = write_operator_question_fake_pi(fake_bin.path())?;
@@ -770,6 +770,53 @@ fn ask_operator_answer_timeout_unavailable_and_restart_black_box() -> TestResult
             .unwrap_or_default()
             .contains("ask_operator unavailable")
     );
+    assert_eq!(
+        unavailable["primary_terminal_reason"]["kind"],
+        "worker_reported_blocked"
+    );
+    assert!(
+        unavailable["primary_terminal_reason"]["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ask_operator unavailable")
+    );
+    assert!(
+        !unavailable["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| {
+                event["type"] == "worker_attempt_failure"
+                    && event["payload"]["failure_kind"] == "missing_slice_commit"
+            })
+    );
+    let unavailable_stem =
+        worker_attempt_output_stem(&unavailable, "slice-ask-unavailable", "slice-worker", 1, 0)?;
+    assert!(
+        !repo_unavailable
+            .path()
+            .join(format!(
+                ".workflow/runs/{unavailable_run_id}/outputs/{unavailable_stem}.check.json"
+            ))
+            .exists(),
+        "blocked worker results must not be subjected to completed-candidate checks"
+    );
+    let monitored = kd(
+        &bin,
+        home_unavailable.path(),
+        &[
+            "monitor",
+            "--run",
+            &unavailable_run_id,
+            "--once",
+            "--interval-ms",
+            "100",
+        ],
+    )?;
+    assert!(!monitored.status.success());
+    let monitored = String::from_utf8(monitored.stdout)?;
+    assert!(monitored.contains("worker_reported_blocked"), "{monitored}");
+    assert!(!monitored.contains("missing_slice_commit"), "{monitored}");
     guard_unavailable.stop();
 
     let home_restart = tempfile::tempdir()?;
@@ -786,9 +833,8 @@ fn ask_operator_answer_timeout_unavailable_and_restart_black_box() -> TestResult
         json!({
             "id": "slice-ask-restart",
             "title": "Ask restart slice",
-            "goal": "Recover an interrupted pending operator question safely.",
-            "acceptance": ["fresh operator answer completes after restart"],
-            "verify": ["grep -q 'operator answer: bravo' slice-ask-restart.txt"]
+            "goal": "Recover an interrupted pending operator question without duplicating its worker.",
+            "acceptance": ["the original worker result remains authoritative after restart"]
         }),
     )?;
     git(repo_restart.path(), &["add", ".gitignore", ".workflow"])?;
@@ -848,21 +894,50 @@ fn ask_operator_answer_timeout_unavailable_and_restart_black_box() -> TestResult
             fake_pi_string.as_str(),
         ],
     )?;
-    let awaiting_fresh = wait_for_pending_question(&bin, home_restart.path(), &restart_run_id)?;
-    let fresh_question = awaiting_fresh["questions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|question| question["state"].as_str() == Some("pending"))
-        .expect("fresh pending question");
-    let fresh_question_id = fresh_question["id"].as_str().unwrap().to_string();
-    assert_ne!(fresh_question_id, old_question_id);
-    kd_ok(
-        &bin,
-        home_restart.path(),
-        &["answer", &restart_run_id, &fresh_question_id, "bravo"],
-    )?;
-    wait_for_status(&bin, home_restart.path(), &restart_run_id, "completed")?;
+    let recovered =
+        wait_for_terminal_status(&bin, home_restart.path(), &restart_run_id, "blocked")?;
+    assert_eq!(recovered["questions"].as_array().unwrap().len(), 1);
+    assert_eq!(recovered["questions"][0]["id"], old_question_id);
+    assert_eq!(recovered["questions"][0]["state"], "interrupted");
+    assert_eq!(recovered["worker_attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(recovered["worker_attempts"][0]["launch_id"], 1);
+    assert!(
+        recovered["run"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ask_operator unavailable")
+    );
+    assert!(recovered["events"].as_array().unwrap().iter().any(|event| {
+        event["type"] == "run_incident"
+            && event["payload"]["kind"] == "cockpit_worker_result_consumed"
+    }));
+    assert_eq!(
+        recovered["primary_terminal_reason"]["kind"],
+        "worker_reported_blocked"
+    );
+    assert!(
+        recovered["primary_terminal_reason"]["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ask_operator unavailable")
+    );
+    assert!(
+        !recovered["events"].as_array().unwrap().iter().any(|event| {
+            event["type"] == "worker_attempt_failure"
+                && event["payload"]["failure_kind"] == "missing_slice_commit"
+        })
+    );
+    let recovered_stem =
+        worker_attempt_output_stem(&recovered, "slice-ask-restart", "slice-worker", 1, 0)?;
+    assert!(
+        !repo_restart
+            .path()
+            .join(format!(
+                ".workflow/runs/{restart_run_id}/outputs/{recovered_stem}.check.json"
+            ))
+            .exists(),
+        "recovered blocked worker results must not be subjected to completed-candidate checks"
+    );
     guard_restart.stop();
 
     Ok(())
@@ -1272,7 +1347,9 @@ fn cockpit_direct_cli_override_beats_durable_herdr_config() -> TestResult {
     let bin = binary_path();
     let home = tempfile::tempdir()?;
     let repo = tempfile::tempdir()?;
+    let fake_bin = tempfile::tempdir()?;
     init_git_repo(repo.path())?;
+    let fake_pi = write_quiet_fake_pi(fake_bin.path())?;
     let guard = DaemonGuard::new(bin.clone(), home.path().to_path_buf());
 
     kd_ok(&bin, home.path(), &["init", "--repo", path(repo.path())])?;
@@ -1292,7 +1369,7 @@ fn cockpit_direct_cli_override_beats_durable_herdr_config() -> TestResult {
         json!({
             "id": "COCKPIT-DIRECT",
             "title": "Cockpit direct override",
-            "goal": "Prove direct cockpit override does not affect fake execution.",
+            "goal": "Prove direct Pi execution has durable wrapper ownership.",
             "acceptance": ["COCKPIT-DIRECT.txt exists"],
             "verify": ["test -f COCKPIT-DIRECT.txt"]
         }),
@@ -1307,6 +1384,10 @@ fn cockpit_direct_cli_override_beats_durable_herdr_config() -> TestResult {
             "run",
             "--repo",
             path(repo.path()),
+            "--agent",
+            "pi",
+            "--pi-bin",
+            path(&fake_pi),
             "--cockpit",
             "direct",
             "--all",
@@ -1316,11 +1397,30 @@ fn cockpit_direct_cli_override_beats_durable_herdr_config() -> TestResult {
         .as_str()
         .expect("run_id")
         .to_string();
-    let completed = wait_for_status(&bin, home.path(), &run_id, "completed")?;
+    wait_for_status(&bin, home.path(), &run_id, "completed")?;
+    let completed = kd_ok(
+        &bin,
+        home.path(),
+        &["status", "--run", &run_id, "--events-limit", "200"],
+    )?;
+    let completed = json_stdout(&completed)?;
     let events = completed["events"].as_array().expect("events");
     assert!(events.iter().all(|event| {
         event["type"].as_str() != Some("cockpit_ready")
             && event["payload"]["kind"].as_str() != Some("cockpit_unavailable")
+    }));
+    assert!(events.iter().any(|event| {
+        event["type"].as_str() == Some("cockpit_worker_start_intent")
+            && event["payload"]["source_of_truth"].as_str() == Some("kd_direct_wrapper_artifacts")
+    }));
+    assert!(events.iter().any(|event| {
+        event["type"].as_str() == Some("run_incident")
+            && event["payload"]["kind"].as_str() == Some("cockpit_worker_terminal_observed")
+            && event["payload"]["source_of_truth"].as_str() == Some("wrapper_result_published")
+    }));
+    assert!(events.iter().any(|event| {
+        event["type"].as_str() == Some("run_incident")
+            && event["payload"]["kind"].as_str() == Some("cockpit_worker_result_consumed")
     }));
 
     guard.stop();
@@ -4747,7 +4847,7 @@ fn monitor_specific_run_returns_error_for_failed_terminal_status() -> TestResult
 
     let failed = kd_ok(&bin, home.path(), &["status", "--run", &run_id])?;
     let failed = json_stdout(&failed)?;
-    assert_eq!(failed["primary_terminal_reason"]["kind"], "failed");
+    assert_eq!(failed["primary_terminal_reason"]["kind"], "command_failed");
     assert_eq!(
         failed["primary_terminal_reason"]["resolution_owner"],
         "daemon"
@@ -4757,7 +4857,7 @@ fn monitor_specific_run_returns_error_for_failed_terminal_status() -> TestResult
         failed["primary_terminal_reason"]["operator_action_required"],
         false
     );
-    assert_eq!(failed["feed"]["terminal_reason"]["kind"], "failed");
+    assert_eq!(failed["feed"]["terminal_reason"]["kind"], "command_failed");
 
     guard.stop();
     Ok(())
@@ -5510,6 +5610,7 @@ else:
         emit({
             "status": "failed",
             "summary": "intentional parallel worker failure",
+            "acceptance_status": [],
         })
         sys.exit(0)
 
@@ -5917,8 +6018,9 @@ if mode == "unavailable":
     emit({
         "status": "blocked",
         "summary": "ask_operator unavailable fallback blocked the worker",
+        "acceptance_status": [],
         "findings": [{
-            "severity": "blocker",
+            "severity": "error",
             "action": "ask-user",
             "description": "ask_operator channel unavailable; worker produced blocked JSON instead of inventing operator intent",
         }],
@@ -5950,8 +6052,9 @@ except Exception as exc:
     emit({
         "status": "blocked",
         "summary": "ask_operator unavailable fallback blocked the worker",
+        "acceptance_status": [],
         "findings": [{
-            "severity": "blocker",
+            "severity": "error",
             "action": "ask-user",
             "description": f"ask_operator channel unavailable: {exc}; worker produced blocked JSON instead of inventing operator intent",
         }],
@@ -5966,8 +6069,9 @@ if result.get("timed_out"):
     emit({
         "status": "blocked",
         "summary": "ask_operator timed out and worker blocked for operator intent",
+        "acceptance_status": [],
         "findings": [{
-            "severity": "blocker",
+            "severity": "error",
             "action": "ask-user",
             "description": f"operator answer timed out; workerAsk question {result.get('question_id')} timed out",
         }],

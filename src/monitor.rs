@@ -1532,6 +1532,7 @@ mod tests {
             remediation: "fix the failing tests, then resume".to_string(),
             disposition: "repairs 2/2 used".to_string(),
             operator_commands: vec!["khazad-doom resume --run kd-test".to_string()],
+            ..TerminalReason::default()
         });
         feed.actions = vec![StatusAction {
             id: "resume-kd-test".to_string(),

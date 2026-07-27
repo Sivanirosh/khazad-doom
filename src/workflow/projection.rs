@@ -417,6 +417,7 @@ fn gate_pane_gate_result_from_economics(details: &RunDetails) -> Option<GateResu
             cache_hit: command.cache_hit,
             skip_reason: command.skip_reason.clone(),
             failure_kind: String::new(),
+            executable: None,
             output_total_bytes: 0,
             output_retained_bytes: 0,
             output_truncated: false,
@@ -1350,10 +1351,48 @@ fn terminal_reason_attention_lines(reason: &TerminalReason) -> Vec<StatusFeedLin
         ),
         StatusFeedRole::Attention,
     )];
-    if !reason.summary.trim().is_empty() {
+    if let Some(cause) = &reason.active_cause {
+        lines.push(line(
+            format!(
+                "Active cause: {} • phase={} • {}",
+                display_or_dash(&cause.kind),
+                display_or_dash(&cause.phase),
+                cause.summary
+            ),
+            StatusFeedRole::Attention,
+        ));
+    } else if !reason.summary.trim().is_empty() {
         lines.push(line(
             format!("Summary: {}", reason.summary),
             StatusFeedRole::Attention,
+        ));
+    }
+    if !reason.resolved_causes.is_empty() {
+        lines.push(line(
+            format!(
+                "Resolved causes: {}",
+                reason
+                    .resolved_causes
+                    .iter()
+                    .map(|cause| format!("{} ({})", cause.kind, cause.summary))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            StatusFeedRole::Dim,
+        ));
+    }
+    if !reason.secondary_causes.is_empty() {
+        lines.push(line(
+            format!(
+                "Secondary active causes: {}",
+                reason
+                    .secondary_causes
+                    .iter()
+                    .map(|cause| format!("{} ({})", cause.kind, cause.summary))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            StatusFeedRole::Warning,
         ));
     }
     if !reason.remediation.trim().is_empty() {
@@ -1859,7 +1898,27 @@ fn economics_block(details: &RunDetails, economics: &RunEconomics) -> StatusFeed
         ));
     }
     counters.push_str(&format!(" • fail-fast {}", economics.gate_fail_fast));
-    let mut lines = vec![line(counters, StatusFeedRole::Info)];
+    let mut lines = vec![
+        line(counters, StatusFeedRole::Info),
+        line(
+            format!(
+                "budgets implementation {} (limit {}/slice) • envelope {} (limit {}/implementation attempt) • slice-repair {} (limit {}/implementation attempt) • integration-repair {} (limit {}/run) • transport {} • verification-resume {} (limit {}/slice) • operator blocks {}",
+                economics.implementation_attempts,
+                economics.worker_max_attempts,
+                economics.worker_envelope_attempts,
+                economics.worker_envelope_max_attempts,
+                economics.slice_repair_attempts,
+                economics.slice_repair_max_attempts,
+                economics.repair_attempts,
+                economics.repair_max_attempts,
+                economics.transport_attempts,
+                economics.verification_resume_attempts,
+                economics.verification_resume_max_attempts,
+                economics.operator_blocks,
+            ),
+            StatusFeedRole::Dim,
+        ),
+    ];
     if let Some(source) = details
         .snapshot
         .sources
@@ -2826,6 +2885,7 @@ mod tests {
                     "khazad-doom resume --run kd-test".to_string(),
                     "khazad-doom resume --run kd-other".to_string(),
                 ],
+                ..TerminalReason::default()
             }),
             feed: None,
         };

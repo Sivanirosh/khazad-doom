@@ -68,6 +68,7 @@ pub(crate) struct PiWrapperArtifacts {
     pub exit_path: PathBuf,
     pub status_path: PathBuf,
     pub result_path: PathBuf,
+    pub result_schema_path: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +78,8 @@ pub(crate) struct PiTuiWorkerArtifacts {
     pub result_path: PathBuf,
     pub extension_dir: PathBuf,
     pub extension_index_path: PathBuf,
+    pub result_schema_path: PathBuf,
+    pub result_schema_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -299,6 +302,7 @@ impl Store {
             exit_path: path("exit.json"),
             status_path: path("status.json"),
             result_path: path("result.json"),
+            result_schema_path: path("result.schema.json"),
         })
     }
 
@@ -320,6 +324,8 @@ impl Store {
             prompt_path: path("prompt.md"),
             command_path: path("command.json"),
             result_path: path("result.json"),
+            result_schema_path: extension_dir.join("result-schema.json"),
+            result_schema_sha256: String::new(),
             extension_index_path: extension_dir.join("index.js"),
             extension_dir,
         })

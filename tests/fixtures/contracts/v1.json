@@ -61,7 +61,7 @@
     "changed_files": [
       "src/domain.rs"
     ],
-    "status": "complete",
+    "status": "fixed",
     "summary": "Shared repair contract fixture completed.",
     "tests_run": [
       "cargo test --all-targets"
@@ -478,7 +478,7 @@
           },
           {
             "role": "attention",
-            "text": "Summary: Run blocked — operator action required"
+            "text": "Active cause: blocked • phase=- • Run blocked — operator action required"
           },
           {
             "role": "attention",
@@ -553,7 +553,7 @@
               },
               {
                 "role": "attention",
-                "text": "Summary: Run blocked — operator action required"
+                "text": "Active cause: blocked • phase=- • Run blocked — operator action required"
               },
               {
                 "role": "attention",
@@ -650,6 +650,13 @@
         },
         "summary_line": "Run blocked — operator action required",
         "terminal_reason": {
+          "active_cause": {
+            "kind": "blocked",
+            "resolution_owner": "operator",
+            "role": "primary",
+            "state": "active",
+            "summary": "Run blocked — operator action required"
+          },
           "disposition": "blocked; handoff is not ready until the operator action is resolved",
           "kind": "blocked",
           "operator_action_required": true,
@@ -673,6 +680,13 @@
         }
       },
       "primary_terminal_reason": {
+        "active_cause": {
+          "kind": "blocked",
+          "resolution_owner": "operator",
+          "role": "primary",
+          "state": "active",
+          "summary": "Run blocked — operator action required"
+        },
         "disposition": "blocked; handoff is not ready until the operator action is resolved",
         "kind": "blocked",
         "operator_action_required": true,
@@ -819,7 +833,7 @@
           },
           {
             "role": "attention",
-            "text": "Summary: Run failed — inspect evidence"
+            "text": "Active cause: failed • phase=- • Run failed — inspect evidence"
           },
           {
             "role": "attention",
@@ -882,7 +896,7 @@
               },
               {
                 "role": "attention",
-                "text": "Summary: Run failed — inspect evidence"
+                "text": "Active cause: failed • phase=- • Run failed — inspect evidence"
               },
               {
                 "role": "attention",
@@ -979,6 +993,13 @@
         },
         "summary_line": "Run failed — inspect evidence",
         "terminal_reason": {
+          "active_cause": {
+            "kind": "failed",
+            "resolution_owner": "daemon",
+            "role": "primary",
+            "state": "active",
+            "summary": "Run failed — inspect evidence"
+          },
           "disposition": "failed; handoff is not ready until the failure is resolved",
           "kind": "failed",
           "operator_action_required": false,
@@ -1002,6 +1023,13 @@
         }
       },
       "primary_terminal_reason": {
+        "active_cause": {
+          "kind": "failed",
+          "resolution_owner": "daemon",
+          "role": "primary",
+          "state": "active",
+          "summary": "Run failed — inspect evidence"
+        },
         "disposition": "failed; handoff is not ready until the failure is resolved",
         "kind": "failed",
         "operator_action_required": false,
@@ -1406,7 +1434,7 @@
           },
           {
             "role": "attention",
-            "text": "Summary: run ended with status cancelled"
+            "text": "Active cause: cancelled • phase=- • run ended with status cancelled"
           },
           {
             "role": "attention",
@@ -1481,7 +1509,7 @@
               },
               {
                 "role": "attention",
-                "text": "Summary: run ended with status cancelled"
+                "text": "Active cause: cancelled • phase=- • run ended with status cancelled"
               },
               {
                 "role": "attention",
@@ -1578,6 +1606,13 @@
         },
         "summary_line": "run is cancelled",
         "terminal_reason": {
+          "active_cause": {
+            "kind": "cancelled",
+            "resolution_owner": "operator",
+            "role": "primary",
+            "state": "active",
+            "summary": "run ended with status cancelled"
+          },
           "disposition": "cancelled by request; handoff is not ready",
           "kind": "cancelled",
           "operator_action_required": true,
@@ -1601,6 +1636,13 @@
         }
       },
       "primary_terminal_reason": {
+        "active_cause": {
+          "kind": "cancelled",
+          "resolution_owner": "operator",
+          "role": "primary",
+          "state": "active",
+          "summary": "run ended with status cancelled"
+        },
         "disposition": "cancelled by request; handoff is not ready",
         "kind": "cancelled",
         "operator_action_required": true,
@@ -1760,7 +1802,7 @@
         "src/domain.rs"
       ],
       "launch_id": 43,
-      "status": "complete",
+      "status": "fixed",
       "summary": "Shared repair contract fixture completed.",
       "tests_run": [
         "cargo test --all-targets"

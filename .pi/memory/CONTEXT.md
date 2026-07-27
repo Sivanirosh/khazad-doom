@@ -1,47 +1,38 @@
 # Context
 
-## Repository state
+## Repository and deployment
 
-- Repository: `/home/sivanirosh/git_repos/khazad-doom`; package version `0.1.0`; Rust edition 2024.
-- Khazad-Doom is a local Rust CLI plus per-user daemon for JSON Issue Slice workflows. Repository contracts and durable run artifacts live under `.workflow/`; daemon runtime state is per-user.
-- The Pi package ships the `khazad-doom` skill and thin `extensions/khazad-monitor` bridge. The daemon injects `extensions/khazad-worker` per native worker attempt for `ask_operator` and `submit_worker_result`.
-- Pi package installation and Rust CLI installation are independent. CLI changes require reinstalling the binary and safely restarting the daemon.
-- Worker profiles are operator-wide in `~/.khazad-doom/agents.toml`; repo-local agent profiles are not runtime inputs.
+- Rust edition 2024; package version `0.1.0`. Repository contracts and durable run artifacts live under `.workflow/`; daemon runtime state is per-user.
+- The package ships the `khazad-doom` skill and thin `extensions/khazad-monitor` bridge. The daemon materializes `extensions/khazad-worker` per native attempt for `ask_operator` and result submission.
+- CLI/package installation and source checkout are independent. Replacing a binary does not update an already-running daemon or Dashboard; verify `command -v khazad-doom`, account for shadowing install roots, and restart only after active work is clear.
+- Worker profiles come only from `~/.khazad-doom/agents.toml`, plus explicit supported run overrides.
 
 ## Architecture
 
 - Dominant path: `main -> cli -> daemon Client/Server -> workflow::Manager -> state/artifact/git/agent seams`.
-- `workflow::Manager` remains the cohesive temporal orchestrator. Refactor around deep invariant-bearing seams, not phase boundaries or file size.
-- Strong seams include `agent::Runner`, `pi_contract`, agent profiles, `artifact::Store`, SQLite state, daemon IPC, domain/wire types, gate/shell/read-model/projection/attention/events/economics/frontier/cockpit modules, Git/worktree helpers, and black-box daemon integration tests.
-- `docs/workflow-invariants.md` is the behavioral contract. `src/pi_contract.rs` owns Pi JSONL parsing, event vocabulary, usage, and launch-failure classification. Unknown future fields/events remain bounded and inspectable.
-- Pi is the sole real worker harness; `fake` is a deterministic test seam. The daemon owns state, policy, authorization, verification, merge, recovery, and handoff. Herdr and Pi UI are execution/display adapters.
+- Scheduling is hybrid: a dependency DAG becomes area-disjoint bounded worker batches; workers fan out, then merges are serial and journaled. Retries/repair are separate bounded loops, and accepted generated follow-ups append as serial singleton work.
+- `workflow::Manager` is the cohesive temporal orchestrator. Deep seams include runner/Pi contracts, artifact storage, SQLite state, daemon IPC, domain/wire types, gate/shell, read-model/projection/attention/events/economics, cockpit, Git/worktrees, and black-box daemon tests.
+- `docs/workflow-invariants.md` is the behavioral contract. Persisted legacy data is read tolerantly; active authority-bearing contracts are strict.
 
-## Workflow behavior
+## Core runtime invariants
 
-- Slices under `.workflow/slices/*.json` are bounded intent contracts. Learning may remain inside goal, acceptance, and literal-prefix `areas`; authority expansion requires operator approval, an authorized replan, or a follow-up slice.
-- Closed dependencies are satisfied and do not rerun. Launches use isolated worktrees and immutable append-only `launch_id`; attempts, retries, repairs, and envelope retries are separate evidence.
-- Active worker/repair wires contain only worker-authored facts. The daemon injects authoritative slice, attempt, launch, and repair-trigger identity.
-- Worker acceptance is a claim; daemon checks and gates attest it. Verification is observationally pure. Parallel layers are integration-atomic, integration is serial and journaled, repair is bounded, and repair cannot expand authority or weaken gates.
-- Completion publication occurs only after a passing gate and commits an explicit daemon-owned manifest from the isolated integration worktree.
-- Questions and replans use typed transactional first-commit-wins decisions. The 60-second exact-option recommendation fallback is allowed only for bounded reversible choices with explicit rationale; ambiguous or authority-expanding cases block.
-- Status/read-model data is rooted in one coherent SQLite snapshot. CLI and Pi/Herdr surfaces paint the same daemon-owned feed/actions.
-- Runtime artifacts under `.workflow/runs/` retain complete authoritative evidence while response tails, telemetry, polling, economics writes, and process supervision remain bounded.
+- Slice `areas` are literal repo-relative prefixes. Learning may stay inside authorized intent; expanding paths, policy, dependencies, public semantics, or security authority requires operator approval or a typed follow-up.
+- Closed dependencies do not rerun. Every launch has immutable append-only identity; attempts, envelope retries, and repairs remain separate evidence.
+- Workers author claims only. The daemon injects authority identity, verifies claims observationally, and publishes only an explicit manifest after a passing integration gate.
+- Parallel layers are integration-atomic; merge is deterministic and restart-safe. Repair cannot broaden authority or weaken gates.
+- Questions and replans persist before delivery and resolve first-commit-wins. Only bounded reversible exact recommendations may use the 60-second fallback.
+- Status, terminal summaries, evidence, and actions derive from one coherent SQLite snapshot. Missing indexed evidence is unavailable, never opportunistically reread.
 
-## Pi TUI and Herdr
+## Pi, Herdr, and monitor operations
 
-- Native Herdr-hosted Pi TUI workers are default when cockpit placement is available. Correctness comes only from daemon-owned result artifacts; pane text, scrollback, labels, and Herdr metadata are non-authoritative.
-- The JSON-wrapper remains an explicit compatibility/fallback path; direct cockpit mode remains headless. Herdr failures may degrade visibility or trigger direct fallback but cannot change workflow truth.
-- Cockpit anchors are resolved live by semantic role. Pane IDs are not durable authority.
-- `extensions/khazad-monitor` is a thin bridge over daemon status/focus actions, not a workflow owner. Worker-question UI may appear in the worker Pi pane only after daemon state is persisted.
-- Core `status`, `watch`, `monitor`, and `attend` remain usable without Pi or Herdr. Tests that bypass CLI helpers must force direct cockpit mode to avoid opening real operator UI.
+- Ordinary runs use implicit cockpit `auto`: native Herdr-hosted Pi TUI when available, safe fallback otherwise. Direct and JSON-wrapper modes remain explicit compatibility paths; `--cockpit direct` is a disclosed headless/test opt-out, and routine `--cockpit herdr` boilerplate is unnecessary.
+- Only explicit `khazad-doom cockpit open` may request Herdr focus. Background placement, run/resume, and attention preserve the operator's current workspace.
+- Pane IDs, labels, text, scrollback, and Herdr metadata are visibility-only. A persisted worker question may emit pane-local `herdr:blocked`; signaling failure never changes daemon question truth.
+- The selected capacity model is multiple worker tabs with at most four panes each, preserving completed panes as bounded history. Treat the implementation as pending integration until it is committed to `main`.
+- The monitor derives terminal/attention/nominal modes from typed `StatusFeed`; `feed.blocks` remains generic evidence and forward compatibility. Live TTY rendering is a height-bounded alternate-screen repaint, not accumulating scrollback.
+- Khazad-Doom owns Pi event-stream storage compaction: preserve deltas, terminal messages, and malformed/unknown evidence while removing redundant cumulative snapshots, recording hashes/counts, and enforcing a typed output budget. The reviewed implementation currently lives on `fix/pi-event-journal`.
 
-## Complexity remediation outcome
+## Current incident context
 
-- `ASK-FALLBACK-01` and CA-01 through CA-09 closed by 2026-07-11; `docs/design/complexity-remediation-2026-07-09.md` holds the closure evidence.
-- CA-03 established immutable launch identity and authorization; CA-04 transactional question/replan decisions; CA-05 durable admission and merge reconciliation; CA-06 coherent snapshot projection; CA-07 bounded runtime evidence and shared process supervision; CA-08 typed closed wires/events/provenance with legacy compatibility; CA-09 shared Rust/Node fixtures and complete CI discovery.
-- CA-09 passed 414 Rust unit tests, 2 confinement tests, 49 daemon integration tests, 38 Node tests, strict clippy/check/format, fixture/slice/roadmap checks, and the reproducible 1/3/10-worker soak.
-
-## Open-slice audit
-
-- `docs/design/evidence/open-slice-ledger-audit-2026-07-11.json` covers all 19 records still runnable: 6 provenance-repair, 6 acceptance-only, 4 superseded-intent, 2 negative-proof, and 1 bounded-remeasurement disposition.
-- The audit is non-authoritative: it closes nothing and never turns failed, blocked, or cancelled runs into completed runs. Use each record's evidence and revisit condition; do not blindly rerun implemented work.
+- A Normia run exposed a cascade across drifting JS/Rust result validation, Snap-resolved verification under `PR_SET_NO_NEW_PRIVS`, retry classification, and Herdr capacity/launch certainty. A later installed-runtime run no longer reproduced that cascade but exposed blocked-result terminal-cause precedence.
+- The current dirty remediation tree contains the follow-up contract, environment, retry, cockpit, and blocked-result work. It is not a clean release baseline until committed and revalidated.

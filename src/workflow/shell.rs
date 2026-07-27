@@ -199,9 +199,18 @@ pub(crate) fn supervised_process_group_exists(pgid: u32) -> bool {
     status == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
+#[derive(Debug, Clone)]
+enum ShellInvocation {
+    OpaqueShell(String),
+    Structured {
+        executable: String,
+        args: Vec<String>,
+    },
+}
+
 pub(crate) struct ShellCommand {
     cwd: PathBuf,
-    command: String,
+    invocation: ShellInvocation,
     timeout: Duration,
     termination_grace: Duration,
     env: BTreeMap<OsString, OsString>,
@@ -217,7 +226,30 @@ impl ShellCommand {
     pub(crate) fn new(cwd: impl AsRef<Path>, command: impl Into<String>) -> Self {
         Self {
             cwd: cwd.as_ref().to_path_buf(),
-            command: command.into(),
+            invocation: ShellInvocation::OpaqueShell(command.into()),
+            timeout: Duration::ZERO,
+            termination_grace: Duration::from_secs(1),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            progress: None,
+            pinned_cwd: None,
+            retained_output_bytes: 64 * 1024,
+            retained_output_lines: 1_000,
+            spill_stem: None,
+        }
+    }
+
+    pub(crate) fn structured(
+        cwd: impl AsRef<Path>,
+        executable: impl Into<String>,
+        args: Vec<String>,
+    ) -> Self {
+        Self {
+            cwd: cwd.as_ref().to_path_buf(),
+            invocation: ShellInvocation::Structured {
+                executable: executable.into(),
+                args,
+            },
             timeout: Duration::ZERO,
             termination_grace: Duration::from_secs(1),
             env: BTreeMap::new(),
@@ -284,23 +316,35 @@ impl ShellCommand {
         let mut supervision = SupervisionPipe::new()?;
         let mut supervisor_result = SupervisorResultPipe::new()?;
         #[cfg(test)]
-        let mut process = {
-            let mut process = Command::new("sh");
-            process.arg("-c").arg(&self.command);
-            process
+        let mut process = match &self.invocation {
+            ShellInvocation::OpaqueShell(command) => {
+                let mut process = Command::new("sh");
+                process.arg("-c").arg(command);
+                process
+            }
+            ShellInvocation::Structured { executable, args } => {
+                let mut process = Command::new(executable);
+                process.args(args);
+                process
+            }
         };
         #[cfg(not(test))]
         let mut process = {
-            let mut process = Command::new(std::env::current_exe().map_err(|err| {
-                ShellCommandError::new(
-                    ShellFailureKind::Supervision,
-                    format!("locate verification command supervisor: {err}"),
-                )
-            })?);
+            // A daemon can outlive an in-place installation. Use the reusable
+            // replacement binary rather than Linux's unspawnable
+            // `/path/khazad-doom (deleted)` current-exe display path.
+            let mut process = Command::new(crate::paths::khazad_child_binary());
             process
                 .arg(COMMAND_SUPERVISOR_ARG)
-                .arg(supervisor_result.write_fd().to_string())
-                .arg(&self.command);
+                .arg(supervisor_result.write_fd().to_string());
+            match &self.invocation {
+                ShellInvocation::OpaqueShell(command) => {
+                    process.arg("--shell").arg(command);
+                }
+                ShellInvocation::Structured { executable, args } => {
+                    process.arg("--exec").arg(executable).args(args);
+                }
+            }
             process
         };
         if self.pinned_cwd.is_none() {
@@ -773,6 +817,18 @@ extern "C" fn request_supervisor_termination(_signal: i32) {
 }
 
 pub(crate) fn run_command_supervisor(command: &str) -> Result<i32> {
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg(command);
+    run_command_supervisor_process(shell, "spawn supervised verification shell")
+}
+
+pub(crate) fn run_structured_command_supervisor(executable: &str, args: &[String]) -> Result<i32> {
+    let mut command = Command::new(executable);
+    command.args(args);
+    run_command_supervisor_process(command, "spawn supervised structured verification command")
+}
+
+fn run_command_supervisor_process(mut command: Command, spawn_context: &str) -> Result<i32> {
     #[cfg(target_os = "linux")]
     {
         if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
@@ -788,13 +844,11 @@ pub(crate) fn run_command_supervisor(command: &str) -> Result<i32> {
     install_supervisor_signal_handler(libc::SIGUSR1)?;
     install_supervisor_signal_handler(libc::SIGTERM)?;
     install_supervisor_signal_handler(libc::SIGINT)?;
-    let mut shell = Command::new("sh");
-    shell.arg("-c").arg(command);
     #[cfg(target_os = "linux")]
     {
         let signal_filter = command_signal_filter(std::process::id());
         unsafe {
-            shell.pre_exec(move || {
+            command.pre_exec(move || {
                 if libc::setpgid(0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -802,9 +856,7 @@ pub(crate) fn run_command_supervisor(command: &str) -> Result<i32> {
             });
         }
     }
-    let mut child = shell
-        .spawn()
-        .context("spawn supervised verification shell")?;
+    let mut child = command.spawn().with_context(|| spawn_context.to_string())?;
     loop {
         if SUPERVISOR_TERMINATE.load(std::sync::atomic::Ordering::SeqCst) {
             terminate_supervisor_descendants()?;

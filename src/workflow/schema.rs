@@ -1,146 +1,169 @@
-pub const WORKER_RESULT_SCHEMA: &str = r#"{
-  "type": "object",
-  "additionalProperties": false,
-  "properties": {
-    "status": {"type": "string", "enum": ["complete", "blocked", "failed"]},
-    "summary": {"type": "string"},
-    "commit_sha": {"type": "string"},
-    "commit_message": {"type": "string"},
-    "changed_files": {"type": "array", "items": {"type": "string"}},
-    "public_interfaces_changed": {"type": "array", "items": {"type": "string"}},
-    "tests_run": {"type": "array", "items": {"type": "string"}},
-    "acceptance_status": {
-      "description": "Worker evidence claims only; not approval. Khazad-Doom attests or rejects evidence separately.",
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "criterion": {"type": "string"},
-          "status": {"type": "string", "enum": ["satisfied", "blocked", "failed"]},
-          "evidence": {"type": "string"}
-        },
-        "required": ["criterion", "status", "evidence"]
-      }
-    },
-    "findings": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "id": {"type": "string"},
-          "severity": {"type": "string", "enum": ["error", "warning", "info"]},
-          "action": {"type": "string", "enum": ["auto-fix", "ask-user", "no-op"]},
-          "file": {"type": "string"},
-          "line": {"type": "integer"},
-          "description": {"type": "string"}
-        },
-        "required": ["severity", "action", "description"]
-      }
-    },
-    "finding_dispositions": {
-      "description": "Required for each actionable finding in a successful output. Workers claim disposition only; the daemon/operator attests or rejects it.",
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "finding_id": {"type": "string"},
-          "finding_index": {"type": "integer", "minimum": 1},
-          "disposition": {"type": "string", "enum": ["fixed", "not_applicable", "documented", "proposed"]},
-          "replan_proposal_id": {"type": "string"},
-          "rationale": {"type": "string"}
-        },
-        "required": ["disposition", "rationale"]
-      }
-    },
-    "candidate_followup_slices": {
-      "description": "Optional complete follow-up slice drafts proposed by the worker. The daemon validates each draft against slice and area-contract rules before creating any replan proposal.",
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "id": {"type": "string"},
-          "title": {"type": "string"},
-          "goal": {"type": "string"},
-          "areas": {"type": "array", "items": {"type": "string"}},
-          "acceptance": {"type": "array", "items": {"type": "string"}},
-          "verify": {"type": "array", "items": {"type": "string"}},
-          "verify_profile": {"type": "string"},
-          "depends_on": {"type": "array", "items": {"type": "string"}},
-          "must_ask_if": {"type": "array", "items": {"type": "string"}},
-          "rationale": {"type": "string"}
-        },
-        "required": ["id", "title", "goal", "areas", "acceptance", "verify", "verify_profile", "depends_on", "must_ask_if", "rationale"]
-      }
-    },
-    "assumptions": {"type": "array", "items": {"type": "string"}}
-  },
-  "required": ["status", "summary", "acceptance_status"]
-}"#;
+/// Canonical worker-result wire contract. These exact bytes are passed to Pi
+/// and injected into the native worker extension. Daemon-owned authority fields
+/// intentionally do not appear here.
+pub const WORKER_RESULT_SCHEMA: &str = include_str!("../../contracts/result/worker-v1.schema.json");
 
-pub const REPAIR_RESULT_SCHEMA: &str = r#"{
-  "type": "object",
-  "additionalProperties": false,
-  "properties": {
-    "status": {"type": "string", "enum": ["no-op", "fixed", "blocked", "failed"]},
-    "summary": {"type": "string"},
-    "commit_sha": {"type": "string"},
-    "changed_files": {"type": "array", "items": {"type": "string"}},
-    "tests_run": {"type": "array", "items": {"type": "string"}},
-    "findings": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "id": {"type": "string"},
-          "severity": {"type": "string", "enum": ["error", "warning", "info"]},
-          "action": {"type": "string", "enum": ["auto-fix", "ask-user", "no-op"]},
-          "file": {"type": "string"},
-          "line": {"type": "integer"},
-          "description": {"type": "string"}
-        },
-        "required": ["severity", "action", "description"]
-      }
-    },
-    "finding_dispositions": {
-      "description": "Required for each actionable finding in a successful repair output. Use disposition=proposed when operator approval/replan is required.",
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "finding_id": {"type": "string"},
-          "finding_index": {"type": "integer", "minimum": 1},
-          "disposition": {"type": "string", "enum": ["fixed", "not_applicable", "documented", "proposed"]},
-          "replan_proposal_id": {"type": "string"},
-          "rationale": {"type": "string"}
-        },
-        "required": ["disposition", "rationale"]
-      }
-    },
-    "candidate_followup_slices": {
-      "description": "Optional complete follow-up slice drafts proposed by the repair worker. The daemon validates each draft against slice and area-contract rules before creating any replan proposal.",
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "id": {"type": "string"},
-          "title": {"type": "string"},
-          "goal": {"type": "string"},
-          "areas": {"type": "array", "items": {"type": "string"}},
-          "acceptance": {"type": "array", "items": {"type": "string"}},
-          "verify": {"type": "array", "items": {"type": "string"}},
-          "verify_profile": {"type": "string"},
-          "depends_on": {"type": "array", "items": {"type": "string"}},
-          "must_ask_if": {"type": "array", "items": {"type": "string"}},
-          "rationale": {"type": "string"}
-        },
-        "required": ["id", "title", "goal", "areas", "acceptance", "verify", "verify_profile", "depends_on", "must_ask_if", "rationale"]
-      }
+/// Canonical integration-repair wire contract. Worker and repair statuses stay
+/// distinct rather than being widened into one ambiguous result root.
+pub const REPAIR_RESULT_SCHEMA: &str = include_str!("../../contracts/result/repair-v1.schema.json");
+
+use crate::domain::{RepairResultWire, WorkerResultWire};
+use anyhow::{Result, bail};
+use serde_json::Value;
+
+/// Decode and enforce the context-free worker wire contract. Slice-specific
+/// authority and evidence attestation remain separate daemon responsibilities.
+pub(crate) fn decode_worker_result_wire(value: Value) -> Result<WorkerResultWire> {
+    let wire: WorkerResultWire = serde_json::from_value(value)?;
+    validate_worker_result_wire(&wire)?;
+    Ok(wire)
+}
+
+/// Decode and enforce the context-free repair wire contract without widening
+/// repair statuses to the worker-result status set.
+pub(crate) fn decode_repair_result_wire(value: Value) -> Result<RepairResultWire> {
+    let wire: RepairResultWire = serde_json::from_value(value)?;
+    validate_repair_result_wire(&wire)?;
+    Ok(wire)
+}
+
+fn validate_worker_result_wire(wire: &WorkerResultWire) -> Result<()> {
+    validate_enum("status", &wire.status, &["complete", "blocked", "failed"])?;
+    validate_nonempty("summary", &wire.summary)?;
+    for (index, evidence) in wire.acceptance_status.iter().enumerate() {
+        validate_nonempty(
+            &format!("acceptance_status[{index}].criterion"),
+            &evidence.criterion,
+        )?;
+        validate_enum(
+            &format!("acceptance_status[{index}].status"),
+            &evidence.status,
+            &["satisfied", "blocked", "failed"],
+        )?;
+        validate_nonempty(
+            &format!("acceptance_status[{index}].evidence"),
+            &evidence.evidence,
+        )?;
     }
-  },
-  "required": ["status", "summary"]
-}"#;
+    validate_findings_and_dispositions(&wire.findings, &wire.finding_dispositions)?;
+    validate_followup_slices(&wire.candidate_followup_slices)
+}
+
+fn validate_repair_result_wire(wire: &RepairResultWire) -> Result<()> {
+    validate_enum(
+        "status",
+        &wire.status,
+        &["no-op", "fixed", "blocked", "failed"],
+    )?;
+    validate_nonempty("summary", &wire.summary)?;
+    validate_findings_and_dispositions(&wire.findings, &wire.finding_dispositions)?;
+    validate_followup_slices(&wire.candidate_followup_slices)
+}
+
+fn validate_findings_and_dispositions(
+    findings: &[crate::domain::FindingWire],
+    dispositions: &[crate::domain::FindingDispositionWire],
+) -> Result<()> {
+    for (index, finding) in findings.iter().enumerate() {
+        validate_enum(
+            &format!("findings[{index}].severity"),
+            &finding.severity,
+            &["error", "warning", "info"],
+        )?;
+        validate_enum(
+            &format!("findings[{index}].action"),
+            &finding.action,
+            &["auto-fix", "ask-user", "no-op"],
+        )?;
+        validate_nonempty(
+            &format!("findings[{index}].description"),
+            &finding.description,
+        )?;
+        if let Some(line) = finding.line {
+            validate_wire_i64_index(&format!("findings[{index}].line"), line)?;
+        }
+    }
+    for (index, disposition) in dispositions.iter().enumerate() {
+        if let Some(finding_index) = disposition.finding_index {
+            validate_wire_index(
+                &format!("finding_dispositions[{index}].finding_index"),
+                finding_index,
+            )?;
+        }
+        validate_enum(
+            &format!("finding_dispositions[{index}].disposition"),
+            &disposition.disposition,
+            &["fixed", "not_applicable", "documented", "proposed"],
+        )?;
+        validate_nonempty(
+            &format!("finding_dispositions[{index}].rationale"),
+            &disposition.rationale,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_followup_slices(slices: &[crate::domain::FollowupSliceDraftWire]) -> Result<()> {
+    for (index, slice) in slices.iter().enumerate() {
+        let root = format!("candidate_followup_slices[{index}]");
+        validate_nonempty(&format!("{root}.id"), &slice.id)?;
+        validate_nonempty(&format!("{root}.title"), &slice.title)?;
+        validate_nonempty(&format!("{root}.goal"), &slice.goal)?;
+        validate_nonempty(&format!("{root}.rationale"), &slice.rationale)?;
+        for (field, values) in [
+            ("areas", &slice.areas),
+            ("acceptance", &slice.acceptance),
+            ("verify", &slice.verify),
+            ("depends_on", &slice.depends_on),
+            ("must_ask_if", &slice.must_ask_if),
+        ] {
+            for (value_index, value) in values.iter().enumerate() {
+                validate_nonempty(&format!("{root}.{field}[{value_index}]"), value)?;
+            }
+        }
+        if let Some(profile) = &slice.verify_profile {
+            validate_nonempty(&format!("{root}.verify_profile"), profile)?;
+        }
+    }
+    Ok(())
+}
+
+const JS_SAFE_INTEGER_MAX: u128 = 9_007_199_254_740_991;
+
+fn validate_wire_i64_index(path: &str, value: i64) -> Result<()> {
+    if value < 1 {
+        bail!("{path} must be at least 1 when present");
+    }
+    if value as u128 > JS_SAFE_INTEGER_MAX {
+        bail!("{path} exceeds the JSON safe-integer maximum");
+    }
+    Ok(())
+}
+
+fn validate_wire_index(path: &str, value: usize) -> Result<()> {
+    if value < 1 {
+        bail!("{path} must be at least 1 when present");
+    }
+    if value as u128 > JS_SAFE_INTEGER_MAX {
+        bail!("{path} exceeds the JSON safe-integer maximum");
+    }
+    Ok(())
+}
+
+fn validate_enum(path: &str, value: &str, allowed: &[&str]) -> Result<()> {
+    if allowed.contains(&value) {
+        Ok(())
+    } else {
+        bail!("{path} has unsupported value {value:?}")
+    }
+}
+
+fn validate_nonempty(path: &str, value: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("{path} must not be empty");
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -216,6 +239,48 @@ mod tests {
             .is_err(),
             "repair wire decoder must reject fields outside the closed schema"
         );
+    }
+
+    #[test]
+    fn worker_wire_rejects_nested_contract_drift() {
+        let error = decode_worker_result_wire(json!({
+            "status": "complete",
+            "summary": "implemented",
+            "acceptance_status": [],
+            "finding_dispositions": [{
+                "disposition": "fixed",
+                "rationale": "fixed",
+                "evidence": "unexpected"
+            }]
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown field `evidence`"));
+
+        let error = decode_repair_result_wire(json!({
+            "status": "complete",
+            "summary": "wrong root status"
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains("unsupported value"));
+    }
+
+    #[test]
+    fn shared_result_conformance_corpus_matches_rust_wire_decoders() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/contracts/result-conformance-v1.json"
+        ))
+        .unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let id = case["id"].as_str().unwrap();
+            let valid = case["valid"].as_bool().unwrap();
+            let value = case["value"].clone();
+            let accepted = match case["contract"].as_str().unwrap() {
+                "worker" => decode_worker_result_wire(value).is_ok(),
+                "repair" => decode_repair_result_wire(value).is_ok(),
+                contract => panic!("unknown result contract {contract:?}"),
+            };
+            assert_eq!(accepted, valid, "conformance case {id}");
+        }
     }
 
     #[test]

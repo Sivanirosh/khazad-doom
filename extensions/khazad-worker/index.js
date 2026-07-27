@@ -1,30 +1,22 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { isDeepStrictEqual } = require('node:util');
 
 const FEEDBACK_WIDGET_ID = 'khazad-doom';
 const FEEDBACK_POLL_MS = 2000;
 const TERMINAL_RUN_STATUSES = new Set(['blocked', 'completed', 'failed', 'cancelled', 'interrupted']);
-const SUBMIT_WORKER_RESULT_SOURCE = 'khazad_worker_submit_worker_result_v1';
-const WORKER_RESULT_STATUSES = new Set(['complete', 'blocked', 'failed']);
-const ACCEPTANCE_EVIDENCE_STATUSES = new Set(['satisfied', 'blocked', 'failed']);
-const WORKER_RESULT_FIELDS = new Set([
-	'status',
-	'summary',
-	'commit_sha',
-	'commit_message',
-	'changed_files',
-	'public_interfaces_changed',
-	'tests_run',
-	'acceptance_status',
-	'findings',
-	'finding_dispositions',
-	'candidate_followup_slices',
-	'assumptions',
-]);
+const SUBMIT_WORKER_RESULT_SOURCE = 'khazad_worker_submit_worker_result_v2';
+const RESULT_SCHEMA_PATH_ENV = 'KHAZAD_RESULT_SCHEMA_PATH';
+const RESULT_SCHEMA_SHA256_ENV = 'KHAZAD_RESULT_SCHEMA_SHA256';
+const DEFAULT_WORKER_RESULT_SCHEMA_PATH = path.resolve(
+	__dirname,
+	'../../contracts/result/worker-v1.schema.json',
+);
 const CUSTOM_ANSWER_CHOICE = 'Type a custom answer…';
 
 function khazadWorkerExtension(pi) {
@@ -370,6 +362,7 @@ function questionPromptTitle(question) {
 }
 
 function registerSubmitWorkerResultTool(pi) {
+	const contract = loadWorkerResultContract();
 	pi.registerTool({
 		name: 'submit_worker_result',
 		label: 'Submit Worker Result',
@@ -380,56 +373,7 @@ function registerSubmitWorkerResultTool(pi) {
 			'Do not paste JSON into the terminal as the final answer when submit_worker_result is available.',
 			'Populate acceptance_status as worker evidence claims only; Khazad-Doom will validate and attest them separately.',
 		],
-		parameters: {
-			type: 'object',
-			properties: {
-				status: { type: 'string', enum: ['complete', 'blocked', 'failed'] },
-				summary: { type: 'string' },
-				commit_sha: { type: 'string' },
-				commit_message: { type: 'string' },
-				changed_files: { type: 'array', items: { type: 'string' } },
-				public_interfaces_changed: { type: 'array', items: { type: 'string' } },
-				tests_run: { type: 'array', items: { type: 'string' } },
-				acceptance_status: {
-					type: 'array',
-					items: {
-						type: 'object',
-						properties: {
-							criterion: { type: 'string' },
-							status: { type: 'string', enum: ['satisfied', 'blocked', 'failed'] },
-							evidence: { type: 'string' },
-						},
-						required: ['criterion', 'status', 'evidence'],
-						additionalProperties: false,
-					},
-				},
-				findings: { type: 'array', items: { type: 'object' } },
-				finding_dispositions: { type: 'array', items: { type: 'object' } },
-				candidate_followup_slices: {
-					type: 'array',
-					items: {
-						type: 'object',
-						additionalProperties: false,
-						properties: {
-							id: { type: 'string' },
-							title: { type: 'string' },
-							goal: { type: 'string' },
-							areas: { type: 'array', items: { type: 'string' } },
-							acceptance: { type: 'array', items: { type: 'string' } },
-							verify: { type: 'array', items: { type: 'string' } },
-							verify_profile: { type: 'string' },
-							depends_on: { type: 'array', items: { type: 'string' } },
-							must_ask_if: { type: 'array', items: { type: 'string' } },
-							rationale: { type: 'string' },
-						},
-						required: ['id', 'title', 'goal', 'areas', 'acceptance', 'verify', 'verify_profile', 'depends_on', 'must_ask_if', 'rationale'],
-					},
-				},
-				assumptions: { type: 'array', items: { type: 'string' } },
-			},
-			required: ['status', 'summary', 'acceptance_status'],
-			additionalProperties: false,
-		},
+		parameters: contract.schema,
 		async execute(_toolCallId, input) {
 			const resultPath = process.env.KHAZAD_WORKER_RESULT_PATH;
 			if (!resultPath) {
@@ -438,7 +382,7 @@ function registerSubmitWorkerResultTool(pi) {
 				});
 			}
 
-			const validationError = validateWorkerResult(input);
+			const validationError = validateJsonSchema(input, contract.schema);
 			if (validationError) {
 				return toolResult(`submit_worker_result rejected invalid worker result: ${validationError}`, {
 					available: true,
@@ -450,22 +394,25 @@ function registerSubmitWorkerResultTool(pi) {
 			const envSliceId = process.env.KHAZAD_SLICE_ID || '';
 			const attempt = Number.parseInt(process.env.KHAZAD_ATTEMPT || '0', 10);
 			const artifact = {
-				schema_version: 1,
+				schema_version: 2,
 				source: SUBMIT_WORKER_RESULT_SOURCE,
+				result_contract_sha256: contract.sha256,
 				submitted_at: new Date().toISOString(),
 				run_id: process.env.KHAZAD_RUN_ID || '',
 				slice_id: envSliceId,
 				attempt: Number.isFinite(attempt) ? attempt : 0,
 				result: input,
 			};
-			writeJsonAtomic(resultPath, artifact);
+			const written = writeWorkerResultOnce(resultPath, artifact);
 			return {
 				content: [{ type: 'text', text: `Submitted Khazad-Doom worker result for ${envSliceId || 'the assigned slice'}.` }],
 				details: {
 					available: true,
-					written: true,
+					written,
+					idempotent_replay: !written,
 					result_path: resultPath,
 					source: SUBMIT_WORKER_RESULT_SOURCE,
+					result_contract_sha256: contract.sha256,
 				},
 				terminate: true,
 			};
@@ -473,66 +420,172 @@ function registerSubmitWorkerResultTool(pi) {
 	});
 }
 
-function validateWorkerResult(result) {
-	if (!result || typeof result !== 'object' || Array.isArray(result)) return 'result must be an object';
-	for (const key of Object.keys(result)) {
-		if (!WORKER_RESULT_FIELDS.has(key)) return `${key} is not part of the worker result contract`;
+function loadWorkerResultContract() {
+	const schemaPath = process.env[RESULT_SCHEMA_PATH_ENV] || DEFAULT_WORKER_RESULT_SCHEMA_PATH;
+	let source;
+	try {
+		source = fs.readFileSync(schemaPath, 'utf8');
+	} catch (error) {
+		throw new Error(`could not read worker result schema ${schemaPath}: ${error?.message || error}`);
 	}
-	for (const key of ['status', 'summary']) {
-		if (typeof result[key] !== 'string' || result[key].trim() === '') return `${key} must be a non-empty string`;
+	let schema;
+	try {
+		schema = JSON.parse(source);
+	} catch (error) {
+		throw new Error(`worker result schema ${schemaPath} is not valid JSON: ${error?.message || error}`);
 	}
-	if (!WORKER_RESULT_STATUSES.has(result.status)) return 'status must be one of complete, blocked, failed';
-	for (const key of ['commit_sha', 'commit_message']) {
-		if (result[key] !== undefined && typeof result[key] !== 'string') return `${key} must be a string when present`;
+	if (!schema || schema.type !== 'object' || schema.additionalProperties !== false) {
+		throw new Error(`worker result schema ${schemaPath} must be a closed object schema`);
 	}
-	for (const key of ['changed_files', 'public_interfaces_changed', 'tests_run', 'assumptions']) {
-		const error = validateOptionalStringArray(result, key);
-		if (error) return error;
+	const sha256 = crypto.createHash('sha256').update(source).digest('hex');
+	const expectedSha256 = process.env[RESULT_SCHEMA_SHA256_ENV] || '';
+	if (expectedSha256 && expectedSha256 !== sha256) {
+		throw new Error(
+			`worker result schema hash mismatch: expected ${expectedSha256}, got ${sha256}`,
+		);
 	}
-	if (!Array.isArray(result.acceptance_status)) return 'acceptance_status must be an array';
-	for (let index = 0; index < result.acceptance_status.length; index += 1) {
-		const item = result.acceptance_status[index];
-		if (!item || typeof item !== 'object' || Array.isArray(item)) {
-			return `acceptance_status[${index}] must be an object`;
+	return { schema, sha256 };
+}
+
+function validateJsonSchema(value, schema, location = 'result') {
+	if (schema.type) {
+		const typeError = validateJsonType(value, schema.type, location);
+		if (typeError) return typeError;
+	}
+	if (Array.isArray(schema.enum) && !schema.enum.some((candidate) => Object.is(candidate, value))) {
+		return `${location} must be one of ${schema.enum.map(String).join(', ')}`;
+	}
+	if (typeof value === 'string' && Number.isInteger(schema.minLength)) {
+		if (Array.from(value).length < schema.minLength) {
+			return `${location} must contain at least ${schema.minLength} character(s)`;
 		}
-		for (const key of ['criterion', 'status', 'evidence']) {
-			if (typeof item[key] !== 'string' || item[key].trim() === '') {
-				return `acceptance_status[${index}].${key} must be a non-empty string`;
+	}
+	if (typeof value === 'number' && Number.isFinite(schema.minimum) && value < schema.minimum) {
+		return `${location} must be at least ${schema.minimum}`;
+	}
+	if (typeof value === 'number' && Number.isFinite(schema.maximum) && value > schema.maximum) {
+		return `${location} must be at most ${schema.maximum}`;
+	}
+	if (Array.isArray(value) && schema.items) {
+		for (let index = 0; index < value.length; index += 1) {
+			const error = validateJsonSchema(value[index], schema.items, `${location}[${index}]`);
+			if (error) return error;
+		}
+	}
+	if (value && typeof value === 'object' && !Array.isArray(value)) {
+		const properties = schema.properties || {};
+		for (const required of schema.required || []) {
+			if (!Object.prototype.hasOwnProperty.call(value, required)) {
+				return `${location}.${required} is required`;
 			}
 		}
-		if (!ACCEPTANCE_EVIDENCE_STATUSES.has(item.status)) {
-			return `acceptance_status[${index}].status must be one of satisfied, blocked, failed`;
+		if (schema.additionalProperties === false) {
+			for (const key of Object.keys(value)) {
+				if (!Object.prototype.hasOwnProperty.call(properties, key)) {
+					return `${location}.${key} is not part of the worker result contract`;
+				}
+			}
+		}
+		for (const [key, propertySchema] of Object.entries(properties)) {
+			if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+			const error = validateJsonSchema(value[key], propertySchema, `${location}.${key}`);
+			if (error) return error;
 		}
 	}
-	for (const key of ['findings', 'finding_dispositions', 'candidate_followup_slices']) {
-		if (result[key] !== undefined && !Array.isArray(result[key])) return `${key} must be an array when present`;
-	}
 	return '';
 }
 
-function validateOptionalStringArray(result, key) {
-	if (result[key] === undefined) return '';
-	if (!Array.isArray(result[key])) return `${key} must be an array when present`;
-	for (let index = 0; index < result[key].length; index += 1) {
-		if (typeof result[key][index] !== 'string') return `${key}[${index}] must be a string`;
+function validateJsonType(value, expected, location) {
+	let valid = false;
+	switch (expected) {
+		case 'object':
+			valid = value !== null && typeof value === 'object' && !Array.isArray(value);
+			break;
+		case 'array':
+			valid = Array.isArray(value);
+			break;
+		case 'string':
+			valid = typeof value === 'string';
+			break;
+		case 'integer':
+			valid = Number.isSafeInteger(value);
+			break;
+		case 'number':
+			valid = typeof value === 'number' && Number.isFinite(value);
+			break;
+		case 'boolean':
+			valid = typeof value === 'boolean';
+			break;
+		default:
+			return `${location} uses unsupported schema type ${expected}`;
 	}
-	return '';
+	return valid ? '' : `${location} must be ${expected === 'object' ? 'an' : 'a'} ${expected}`;
 }
 
-function writeJsonAtomic(filePath, value) {
+function writeWorkerResultOnce(filePath, value) {
 	fs.mkdirSync(path.dirname(filePath), { recursive: true });
-	const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+	const tempPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`;
 	try {
-		fs.writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-		fs.renameSync(tempPath, filePath);
-	} catch (error) {
+		fs.writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`, {
+			mode: 0o600,
+			flag: 'wx',
+		});
+		const tempFd = fs.openSync(tempPath, 'r');
+		try {
+			fs.fsyncSync(tempFd);
+		} finally {
+			fs.closeSync(tempFd);
+		}
+		try {
+			// Linking a complete same-directory temporary file publishes without
+			// replacing a prior authoritative result. Unlike rename, EEXIST is an
+			// atomic first-writer-wins outcome.
+			fs.linkSync(tempPath, filePath);
+			fsyncDirectory(path.dirname(filePath));
+			return true;
+		} catch (error) {
+			if (error?.code !== 'EEXIST') throw error;
+			let existing;
+			try {
+				existing = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+			} catch (readError) {
+				throw new Error(`worker result already exists but is unreadable: ${readError?.message || readError}`);
+			}
+			if (!sameWorkerResultSubmission(existing, value)) {
+				throw new Error('worker result already exists with conflicting authoritative content');
+			}
+			return false;
+		}
+	} finally {
 		try {
 			fs.rmSync(tempPath, { force: true });
 		} catch (_cleanupError) {
-			// Best-effort cleanup; preserve the original write error.
+			// Best-effort cleanup; preserve the publication outcome.
 		}
-		throw error;
 	}
+}
+
+function fsyncDirectory(directoryPath) {
+	const directoryFd = fs.openSync(directoryPath, 'r');
+	try {
+		fs.fsyncSync(directoryFd);
+	} finally {
+		fs.closeSync(directoryFd);
+	}
+}
+
+function sameWorkerResultSubmission(existing, candidate) {
+	for (const field of [
+		'schema_version',
+		'source',
+		'result_contract_sha256',
+		'run_id',
+		'slice_id',
+		'attempt',
+	]) {
+		if (!Object.is(existing?.[field], candidate?.[field])) return false;
+	}
+	return isDeepStrictEqual(existing?.result, candidate?.result);
 }
 
 function createFeedbackAdapter() {
