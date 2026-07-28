@@ -1,0 +1,45 @@
+{
+  "id": "AR-01",
+  "title": "Persist research authority, observations, budgets, and provenance",
+  "goal": "Add additive transactional state for exact research checkpoints, operator grants, campaigns, launch certainty, per-observation facts, immutable budgets and deadlines, global holdout use, recommendations, and relational proposal provenance.",
+  "status": "open",
+  "depends_on": [
+    "AR-00"
+  ],
+  "areas": [
+    ".workflow/slices/AR-01.json",
+    "src/domain.rs",
+    "src/state.rs",
+    "src/workflow/events.rs",
+    "tests/daemon/mod.rs",
+    "tests/daemon/research.rs",
+    "tests/fixtures/state/pre-research-v1.sql",
+    "tests/fixtures/state/research-unknown-events-v1.sql"
+  ],
+  "acceptance": [
+    "Fresh and exact pre-research databases open through additive, idempotent migrations without rewriting historical runs, slices, events, decisions, proposals, or economics.",
+    "Normalized checkpoint and authorization rows bind the canonical research checkpoint identity, revision, repository, baseline commit and tree, authorizing Slice source commit and raw hash, area subset, immutable campaign payload hash, decision deadline, and accepted operator decision.",
+    "One pending authorization proposal and one fresh operator decision ID are exact-replay idempotent and conflict on payload drift; no worker, Frontier, recovery, timeout, or resume path can create or replace the accepted single-use grant.",
+    "Campaign admission, grant consumption, budget reservation, controller allocation, per-observation reservation and transition, global holdout-manifest reservation, cancellation, recommendation, and typed event append are transactional and first-commit-wins.",
+    "Every controller and observation start has immutable NotStarted, Started, StartUnknown, or completed evidence; only proven NotStarted work may follow its explicit bounded retry, while StartUnknown consumes its reservation and blocks rather than relaunching.",
+    "The persisted absolute campaign deadline counts daemon downtime and cannot be extended on resume; after expiry, recovery may only reconcile already-started work or terminalize.",
+    "A sealed holdout manifest has at most one V1 evaluation-set reservation across daemon homes: global means an atomic append-only use lease in a trusted evaluator-owner ledger outside every KHAZAD_HOME and candidate-visible path, keyed by immutable manifest identity and surviving disposable-state deletion; the StateStore records the bound lease identity transactionally. Reservation occurs before evaluator launch, and Started, failed-start-after-exec, StartUnknown, malformed result, timeout, crash, cancellation after reservation, or integrity failure conservatively spend that use.",
+    "authorize_research_campaign_v1 proposals have a typed operator-only policy and can be created only by the dedicated preparation transaction; StateStore rejects their auto-accept independently of Frontier classification, and generic proposal creation cannot forge that action or policy.",
+    "Recommendations have typed rows, and follow-up proposals carry immutable daemon-written foreign-key provenance to a research recommendation plus operator-only policy; generic proposal creation and IPC cannot supply, alter, or clear that provenance.",
+    "Rollback, concurrent reservation, duplicate and conflicting command, unknown-event, migration, deadline, and every launch-certainty path have deterministic tests."
+  ],
+  "must_ask_if": [
+    "A destructive migration, historical rewrite, JSON artifact as workflow authority, nullable core identity, deadline extension, or budget refund after an uncertain start is proposed.",
+    "A launch or holdout reservation cannot commit before its external side effect.",
+    "Research provenance can be written or changed through a generic proposal API, or expired or StartUnknown work would be relaunched."
+  ],
+  "verify": [
+    "cargo test state::tests::research -- --list | grep -Eq ': test$' && cargo test state::tests::research --quiet",
+    "cargo test workflow::events::tests::research -- --list | grep -Eq ': test$' && cargo test workflow::events::tests::research --quiet",
+    "cargo test --test daemon_integration research_state -- --list | grep -Eq ': test$' && cargo test --test daemon_integration research_state --quiet",
+    "cargo test --test daemon_integration research_deadline -- --list | grep -Eq ': test$' && cargo test --test daemon_integration research_deadline --quiet",
+    "cargo test --test daemon_integration research_holdout_ledger -- --list | grep -Eq ': test$' && cargo test --test daemon_integration research_holdout_ledger --quiet"
+  ],
+  "verify_profile": "full",
+  "verify_timeout_seconds": 3600
+}

@@ -1,0 +1,50 @@
+{
+  "id": "AR-02B",
+  "title": "Build the daemon evaluator and deterministic corpus",
+  "goal": "Implement strict evaluator-owned single-process observations and deterministic development and synthetic holdout corpora on top of the already-proven controller and observation confinement profiles.",
+  "status": "open",
+  "depends_on": [
+    "AR-02A"
+  ],
+  "areas": [
+    ".workflow/slices/AR-02B.json",
+    "contracts/research/evaluator-result-v1.schema.json",
+    "src/artifact.rs",
+    "src/domain.rs",
+    "src/gitutil.rs",
+    "src/workflow/confinement.rs",
+    "src/workflow/evaluator.rs",
+    "src/workflow/mod.rs",
+    "src/workflow/research.rs",
+    "src/workflow/shell.rs",
+    "tests/fixtures/autoresearch/",
+    "tests/fixtures/autoresearch-corpus-v1.json",
+    "tests/research_confinement.rs",
+    "tests/research_evaluator.rs"
+  ],
+  "acceptance": [
+    "Evaluator executable and configuration, corpus manifest, result schema, environment profile, seed and repeat schedule, subject commit and tree, comparator policy, and generated fixture bytes are exact content-addressed inputs.",
+    "Each evaluator invocation measures exactly one immutable observation identity and launches exactly one confined subject process; the evaluator coordinator owns corpus access and passes only the current bounded case through an evaluator-owned input pipe without mounting or revealing the corpus root.",
+    "The evaluator, never candidate logs, emits one recursively strict fixed-point decimal observation over an authenticated evaluator-owned result channel; subject claims cannot choose identity, score, budget, comparison, or verdict.",
+    "Development diagnostics are separately bounded and marked untrusted; holdout stdout, stderr, filenames, scratch, per-case output, case result, timing, and resource details remain inside evaluator-owned quarantine and never enter public artifacts, events, logs, projections, proposals, or worker prompts.",
+    "Before any holdout invocation, the evaluator atomically acquires the manifest's one-use lease from the trusted evaluator-owner ledger outside every daemon home and candidate-visible path; lease uncertainty is conservatively spent, and the daemon stores only its bound identity and sealed use accounting.",
+    "Only sealed observation rows, integrity hashes, use accounting, and the coarse comparator verdict may persist for holdout. Quarantine cleanup requires positive ownership, durable outcome evidence, and confirmed transient-service and cgroup inactivity or a successful kill-and-join of the positively owned cgroup; unreconciled StartUnknown work retains quarantine and blocks.",
+    "Adversarial fixtures cover forged score and identity, malformed or non-canonical decimal values, subject and evaluator mutation, environment drift, stdout, stderr, filename, scratch, timing, resource, and result-channel exfiltration attempts, cancellation, and byte-stable regeneration.",
+    "Live sealed holdout material is outside the repository; every checked-in holdout fixture is synthetic security-test data and cannot authorize or satisfy a live campaign.",
+    "Only hand-authored fixture candidates execute in this Slice; no Pi process, real candidate generation, campaign admission, holdout use, or promotion occurs."
+  ],
+  "must_ask_if": [
+    "The evaluator must trust candidate-authored logs, identity, score, timing, or resource claims.",
+    "Live sealed inputs would be tracked, mounted into a subject, disclosed through durable or public output, or reused after a spent or uncertain reservation.",
+    "Comparator calibration, deterministic corpus regeneration, or evaluator correctness evidence is unavailable for live use."
+  ],
+  "verify": [
+    "cargo test workflow::evaluator::tests -- --list | grep -Eq ': test$' && cargo test workflow::evaluator::tests -- --test-threads=1",
+    "cargo test --test research_evaluator -- --test-threads=1",
+    "cargo test --test research_confinement research_evaluator -- --list | grep -Eq ': test$' && cargo test --test research_confinement research_evaluator -- --test-threads=1",
+    "tests/fixtures/autoresearch/generate --check",
+    "cargo fmt --all -- --check"
+  ],
+  "verify_profile": "full",
+  "verify_timeout_seconds": 3600
+}

@@ -1,0 +1,56 @@
+{
+  "id": "AR-04",
+  "title": "Orchestrate one restart-safe development campaign",
+  "goal": "Connect one accepted exact campaign grant, one confined Pi controller, sample-granular development observations, finite budgets, deadlines, cancellation, and bounded evidence without entering ordinary worker, merge, Repair, Gate, holdout, or publication semantics.",
+  "status": "open",
+  "depends_on": [
+    "AR-03"
+  ],
+  "areas": [
+    ".workflow/slices/AR-04.json",
+    "docs/design/autoresearch-campaigns.md",
+    "docs/workflow-invariants.md",
+    "src/agent.rs",
+    "src/agent_profile.rs",
+    "src/artifact.rs",
+    "src/domain.rs",
+    "src/gitutil.rs",
+    "src/paths.rs",
+    "src/state.rs",
+    "src/workflow/confinement.rs",
+    "src/workflow/evaluator.rs",
+    "src/workflow/events.rs",
+    "src/workflow/manager.rs",
+    "src/workflow/research.rs",
+    "src/workflow/shell.rs",
+    "tests/daemon/mod.rs",
+    "tests/daemon/research.rs",
+    "tests/fixtures/autoresearch/fake-pi/"
+  ],
+  "acceptance": [
+    "Manager consumes only one accepted, unexpired, single-use authorize_research_campaign_v1 grant at its exact research_authorization_v1 checkpoint after rechecking run revision, repository, execution epoch, baseline commit and tree, authorizing Slice source and hash, mission envelope, area subset, campaign hash, and both absolute deadlines.",
+    "A research-host run never creates an ordinary worker or integration worktree, never dispatches or closes its authorizing Slice, and runs only when ordinary workers, merge, repair, gate, publication, install, service, and restart activity are quiescent.",
+    "The sole controller and every development observation have separate reserve, launch, start-certainty, reconcile, ingest, and record transitions; immutable intent and budget commit before each external process start and every action launches at most one process.",
+    "Crash tests at allocation, pre-start, post-start, output, result, and state-commit boundaries cause no duplicate controller, observation, sample, budget, event, or artifact side effect; Started work is reconciled, only proven NotStarted work follows its bounded retry, and StartUnknown consumes the reservation, retains quarantine, and blocks until positive ownership plus confirmed cgroup inactivity or successful kill-and-join proves death.",
+    "The absolute campaign deadline is checked before every reservation, downtime counts, cancellation reaches every positively owned descendant, and expired campaigns only reconcile or terminalize.",
+    "Development observations use immutable baseline and candidate subject identities, partition, seed, repeat, evaluator, corpus, environment, and policy hashes; deterministic comparison records correctness floors, effect threshold, confirmation, and one coarse verdict.",
+    "SQLite remains lifecycle authority and bounded projections live under .workflow/runs/<run>/outputs/research/<campaign>/; candidate-authored output remains untrusted and cannot become measurement or authority.",
+    "No trial commit or identity enters SliceRun, merge journal, integration repair, GateResult, final SHA, publication manifest, install, deployment, service mutation, or daemon restart paths.",
+    "A development verdict other than Better terminalizes without holdout; Better only marks the campaign eligible for AR-05's separately reserved sealed holdout."
+  ],
+  "must_ask_if": [
+    "Checkpoint, run revision, Slice hash, baseline, grant, mission envelope, area subset, campaign hash, decision deadline, or campaign deadline is stale or ambiguous.",
+    "A process start cannot be classified NotStarted, Started, or StartUnknown, or an observation action would invoke more than one evaluator process.",
+    "Research would overlap ordinary worker, merge, repair, gate, publication, install, service, or restart activity, or any trial integration is requested."
+  ],
+  "verify": [
+    "cargo test --test daemon_integration research_reservation_before_launch -- --list | grep -Eq ': test$' && cargo test --test daemon_integration research_reservation_before_launch --quiet",
+    "cargo test --test daemon_integration research_restart -- --list | grep -Eq ': test$' && cargo test --test daemon_integration research_restart --quiet",
+    "cargo test --test daemon_integration research_cancel -- --list | grep -Eq ': test$' && cargo test --test daemon_integration research_cancel --quiet",
+    "cargo test --test daemon_integration research_artifacts -- --list | grep -Eq ': test$' && cargo test --test daemon_integration research_artifacts --quiet",
+    "cargo test --test daemon_integration research_deadline -- --list | grep -Eq ': test$' && cargo test --test daemon_integration research_deadline --quiet",
+    "cargo test --test daemon_integration research_never_integrates_trial -- --list | grep -Eq ': test$' && cargo test --test daemon_integration research_never_integrates_trial --quiet"
+  ],
+  "verify_profile": "full",
+  "verify_timeout_seconds": 3600
+}

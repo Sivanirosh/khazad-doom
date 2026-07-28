@@ -1,0 +1,54 @@
+{
+  "id": "AR-03",
+  "title": "Add strict fake-only Pi research transport and candidate validation",
+  "goal": "Add a distinct strict ResearchTrial wire over the existing schema-selected submit tool and independently validate one-generation candidate commits through fake transport only, without reserving or launching a production campaign controller.",
+  "status": "open",
+  "depends_on": [
+    "AR-02B"
+  ],
+  "areas": [
+    ".workflow/slices/AR-03.json",
+    "contracts/result/research-trial-v1.schema.json",
+    "extensions/khazad-worker/index.js",
+    "extensions/khazad-worker/index.test.mjs",
+    "src/agent.rs",
+    "src/agent_profile.rs",
+    "src/artifact.rs",
+    "src/domain.rs",
+    "src/gitutil.rs",
+    "src/pi_contract.rs",
+    "src/workflow/prompts.rs",
+    "src/workflow/research.rs",
+    "src/workflow/schema.rs",
+    "src/workflow/shell.rs",
+    "tests/fixtures/autoresearch/fake-pi/",
+    "tests/fixtures/contracts/result-conformance-v1.json",
+    "tests/research_transport.rs",
+    "tests/result-contract-conformance.test.mjs"
+  ],
+  "acceptance": [
+    "Worker, Repair, and ResearchTrial remain distinct recursively strict Rust and Node contracts even though the existing submit_worker_result tool loads the daemon-selected schema path and hash; no widened union wire or second submission tool is added.",
+    "ResearchTrial contains candidate-authored claims only and cannot supply run, campaign, checkpoint, trial, launch, observation, commit, tree, measurement, budget, comparison, recommendation, proposal, or promotion authority.",
+    "The daemon-owned controller prompt and named researcher profile are exact, bounded, and attested, and contain no evaluator, corpus, holdout, comparator result, daemon token, or ordinary worker authority.",
+    "Independent validation resolves a clean candidate commit and tree with exactly the pinned baseline parent, generation depth one, no moving reference, no second parent, no submodule or dependency/toolchain mutation, and a component-aware diff wholly inside the immutable candidate-write areas.",
+    "Validation rejects dirty, wrong-parent, merge, second-generation, symlink, canonicalization, path-prefix, hardlink, denied-path, toolchain, and worker-reported identity cases without trusting controller output.",
+    "Fake Runner and fake Pi tests prove schema path and hash selection, strict decode, one-write artifact behavior, bounded canonical event-journal parity, and independent Git validation.",
+    "This Slice adds no Manager call site, durable controller reservation, real Pi launch, production campaign launch path, evaluation, holdout use, recommendation, integration, or publication side effect."
+  ],
+  "must_ask_if": [
+    "The generic schema-selected submit tool cannot preserve distinct ResearchTrial semantics, or the researcher profile and controller prompt cannot be pinned.",
+    "A shared Git worktree administration root, ordinary worker environment, second result submission tool, real controller launch, or durable launch claim is required before AR-04.",
+    "Candidate validity would depend on worker-reported commit, tree, parent, diff, or measurements."
+  ],
+  "verify": [
+    "cargo test agent::tests::research_trial -- --list | grep -Eq ': test$' && cargo test agent::tests::research_trial --quiet",
+    "cargo test workflow::schema::tests::research_trial -- --list | grep -Eq ': test$' && cargo test workflow::schema::tests::research_trial --quiet",
+    "cargo test workflow::research::tests::candidate -- --list | grep -Eq ': test$' && cargo test workflow::research::tests::candidate --quiet",
+    "cargo test --test research_transport --quiet",
+    "node --test extensions/khazad-worker/index.test.mjs tests/result-contract-conformance.test.mjs",
+    "npm run check:extension",
+    "cargo fmt --all -- --check"
+  ],
+  "verify_profile": "full",
+  "verify_timeout_seconds": 3600
+}

@@ -1,0 +1,56 @@
+{
+  "id": "AR-00",
+  "title": "Freeze finite research authority and pure policy",
+  "goal": "Define strict finite Autoresearch V1 authority, immutable worker authorization, contracts, per-observation actions, budgets, and deterministic comparison policy without executing Git, SQLite, Pi, evaluator, or other external research side effects.",
+  "status": "open",
+  "depends_on": [],
+  "areas": [
+    ".workflow/slices/AR-00.json",
+    "contracts/research/campaign-v1.schema.json",
+    "contracts/research/evaluator-result-v1.schema.json",
+    "contracts/result/research-trial-v1.schema.json",
+    "docs/design/autoresearch-campaigns.md",
+    "docs/workflow-invariants.md",
+    "src/domain.rs",
+    "src/workflow/frontier.rs",
+    "src/workflow/manager.rs",
+    "src/workflow/mod.rs",
+    "src/workflow/research.rs",
+    "src/workflow/schema.rs",
+    "tests/daemon_integration.rs",
+    "tests/fixtures/contracts/result-conformance-v1.json",
+    "tests/result-contract-conformance.test.mjs"
+  ],
+  "acceptance": [
+    "The externally reviewed prerequisite implementation is commit a572bf9f5b09fd315808f5571b0bb7015936f2e1, that commit is an ancestor of this Slice's admitted baseline, and this evidence does not edit, close, retire, select, or otherwise falsify the still-open PREAUTO-STAB-01 repository Slice.",
+    "Campaign admission requires an exact research-host run, execution epoch, quiescent research_authorization_v1 checkpoint, baseline commit and tree, one open authorizing Slice at a pinned source commit and raw contract SHA-256, literal candidate-write areas contained by both that Slice and the host mission envelope, and one accepted single-use authorize_research_campaign_v1 operator decision.",
+    "A campaign draft, MissionEnvelope, Frontier state, worker output, timeout, recovery, or a closed, stale, non-selected, or superseded Slice cannot grant campaign authority; the authorizing Slice remains open and research never implements or closes it.",
+    "V1 permits exactly one candidate, generation depth one, one pre-allocated controller launch slot, fixed observation identities, at most one globally reserved sealed-holdout evaluation set per manifest, immutable positive budgets, an absolute campaign deadline, resumability, and cancellation.",
+    "ResearchAction selects at most one external side effect: controller and observation actions each carry immutable reservation, launch, reconciliation, and ingestion identities, and every observation binds campaign, partition, subject, commit and tree, seed, repeat ordinal, evaluator, corpus, environment, and policy hashes.",
+    "Worker, Repair, ResearchTrial, evaluator, campaign, authorization, observation, comparison, budget, holdout-use, recommendation, and provenance contracts are versioned, recursively strict, and domain-distinct; trial claims contain no daemon identity, measurement, budget, comparison, recommendation, or promotion authority.",
+    "Correctness and safety floors are hard constraints; deterministic fixed-point comparison requires the configured minimum effect and confirmation on development observations before a single sealed-holdout attempt is eligible.",
+    "Trial commits are quarantined evidence only and can never be merged, cherry-picked, published, installed, deployed, used to mutate services, or represented as a Slice result; success can only recommend a pending ordinary append-only add_followup_slice proposal for a later operator decision and ordinary run.",
+    "Research authorization and every research-linked promotion proposal are unconditionally operator-only with no timeout fallback or Frontier auto-decision.",
+    "Every Slice continues to list its own JSON path as the operator-required declaration of its daemon-owned close-record path, but worker and repair commits treat the admitted authorizing contract as immutable: Manager compares the exact base and worker commits and rejects any delta to that Slice path even when it is area-authorized; tests cover direct workers, integration Repair, every selected authorizing Slice, and unchanged daemon completion closure. The operator independently checks the complete bootstrap AR-00 base-to-worker diff before integration.",
+    "One shared component-aware area-containment rule is used by direct-worker enforcement, worker and integration Repair, research mission and authorizing-Slice subset checks, and Frontier: an area without trailing slash authorizes that exact file only, an area ending slash authorizes that directory and its component descendants, and replacing an exact authorized file with a directory or subtree is rejected. Deterministic tests prove exact-file, directory, sibling-prefix, replacement, and cross-path parity.",
+    "The pure research policy module contains no production process launch, Git mutation, SQLite write, Pi call, evaluator execution, or campaign scheduling call site."
+  ],
+  "must_ask_if": [
+    "Commit a572bf9f5b09fd315808f5571b0bb7015936f2e1 is not an ancestor, the materialization commit contains paths other than the operator-authored AR Slice JSON files, PREAUTO-STAB-01 would be selected or changed, or finite V1 was not explicitly resumed by the operator.",
+    "Authority cannot bind both an exact open Slice contract and a fresh accepted operator decision at an exact quiescent checkpoint.",
+    "More than one candidate, generation depth above one, recursive generation, mutable evaluation policy, direct trial application, automatic research authorization, or automatic research-linked proposal acceptance is requested.",
+    "A new statistics or schema-validation dependency is required."
+  ],
+  "verify": [
+    "git merge-base --is-ancestor a572bf9f5b09fd315808f5571b0bb7015936f2e1 HEAD",
+    "cargo test workflow::research::tests -- --list | grep -Eq ': test$' && cargo test workflow::research::tests --quiet",
+    "cargo test workflow::frontier::tests::research_authorization -- --list | grep -Eq ': test$' && cargo test workflow::frontier::tests::research_authorization --quiet",
+    "cargo test workflow::schema::tests -- --list | grep -Eq ': test$' && cargo test workflow::schema::tests --quiet",
+    "cargo test authorizing_slice_contract -- --list | grep -Eq ': test$' && cargo test authorizing_slice_contract --quiet",
+    "cargo test area_containment_contract -- --list | grep -Eq ': test$' && cargo test area_containment_contract --quiet",
+    "node --test tests/result-contract-conformance.test.mjs",
+    "cargo fmt --all -- --check"
+  ],
+  "verify_profile": "full",
+  "verify_timeout_seconds": 3600
+}

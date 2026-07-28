@@ -1,0 +1,67 @@
+{
+  "id": "AR-06",
+  "title": "Expose proposal-first research lifecycle and coherent status",
+  "goal": "Add strict prepare, resume, status, and cancel operator commands while reusing the existing replan decision channel and projecting one transactional daemon snapshot without exposing sealed holdout information.",
+  "status": "open",
+  "depends_on": [
+    "AR-05"
+  ],
+  "areas": [
+    ".workflow/slices/AR-06.json",
+    "docs/design/autoresearch-campaigns.md",
+    "extensions/khazad-monitor/index.js",
+    "extensions/khazad-monitor/index.test.mjs",
+    "src/cli.rs",
+    "src/daemon.rs",
+    "src/domain.rs",
+    "src/ipc.rs",
+    "src/main.rs",
+    "src/monitor.rs",
+    "src/state.rs",
+    "src/workflow/attention.rs",
+    "src/workflow/cockpit.rs",
+    "src/workflow/events.rs",
+    "src/workflow/manager.rs",
+    "src/workflow/projection.rs",
+    "src/workflow/read_model.rs",
+    "src/workflow/research.rs",
+    "tests/contract-fixtures.test.mjs",
+    "tests/daemon/mod.rs",
+    "tests/daemon/research.rs",
+    "tests/fixtures/contracts/generate",
+    "tests/fixtures/contracts/v1.json",
+    "tests/fixtures/projection_information_feed_golden.json",
+    "tests/fixtures/projection_research.json",
+    "tests/fixtures/research_monitor.golden.txt",
+    "tests/fixtures/status-response-parity.json",
+    "tests/fixtures/status-response-parity.txt"
+  ],
+  "acceptance": [
+    "research prepare is proposal-only: it validates one exact open dependency-ready authorizing Slice, creates a held research-host run without an ordinary worker or integration worktree, records the exact research_authorization_v1 checkpoint, and atomically creates one pending authorize_research_campaign_v1 proposal, but launches nothing.",
+    "The checkpoint ID is a canonical-JSON SHA-256 over repository, run ID, execution epoch, checkpoint kind, baseline commit and tree, authorizing Slice ID, source commit and raw hash, mission-envelope and candidate-area identities, and campaign contract hash.",
+    "The existing strict replan accept, reject, or defer command supplies the sole fresh operator decision before the explicit decision deadline; timeout never accepts, no Frontier fallback applies, and acceptance creates one single-use grant bound to the immutable absolute campaign deadline.",
+    "research resume consumes only an accepted exact grant and cannot alter checkpoint, Slice, baseline, areas, identities, budgets, policy, deadline, or holdout state; research status and cancel are typed daemon commands.",
+    "All newly added active IPC request DTOs deny unknown fields, require idempotency identities where mutating, and expose no API for arbitrary launch, observation, measurement, comparison, recommendation, checkpoint, provenance, or holdout-use facts.",
+    "Concurrent prepare, decision, resume, and cancel operations have one durable first-commit winner; exact replay is idempotent and payload drift conflicts.",
+    "Status, monitor, cockpit, and attention derive from one SQLite snapshot and expose bounded authority, budget, progress, launch certainty, deadlines, cancellation, and coarse verdicts without sealed measurements, outputs, filenames, timing, resource details, or quarantine paths.",
+    "Old databases, old runs, absent research data, and unknown events remain inspectable, and generated JSON and text fixtures remain byte-stable."
+  ],
+  "must_ask_if": [
+    "A second campaign-decision channel, timeout acceptance, non-operator campaign grant, mutable resume, or public mutation of daemon-owned research facts is requested.",
+    "A renderer must infer semantics from logs or artifacts rather than the typed snapshot.",
+    "Raw or sealed observation data, timing, resource details, filenames, outputs, or quarantine paths are requested through public status or IPC."
+  ],
+  "verify": [
+    "cargo test ipc::tests::research -- --list | grep -Eq ': test$' && cargo test ipc::tests::research --quiet",
+    "cargo test cli::tests::research -- --list | grep -Eq ': test$' && cargo test cli::tests::research --quiet",
+    "cargo test monitor::tests::research -- --list | grep -Eq ': test$' && cargo test monitor::tests::research --quiet",
+    "cargo test workflow::read_model::tests::research -- --list | grep -Eq ': test$' && cargo test workflow::read_model::tests::research --quiet",
+    "cargo test workflow::projection::tests::research -- --list | grep -Eq ': test$' && cargo test workflow::projection::tests::research --quiet",
+    "cargo test --test daemon_integration research_lifecycle -- --list | grep -Eq ': test$' && cargo test --test daemon_integration research_lifecycle --quiet",
+    "cargo test --test daemon_integration research_projection -- --list | grep -Eq ': test$' && cargo test --test daemon_integration research_projection --quiet",
+    "tests/fixtures/contracts/generate --check",
+    "node --test tests/contract-fixtures.test.mjs extensions/khazad-monitor/index.test.mjs"
+  ],
+  "verify_profile": "full",
+  "verify_timeout_seconds": 3600
+}

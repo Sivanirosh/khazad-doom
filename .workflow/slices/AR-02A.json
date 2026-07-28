@@ -1,0 +1,47 @@
+{
+  "id": "AR-02A",
+  "title": "Prove Linux V1 controller and observation confinement",
+  "goal": "Implement and adversarially prove the exact fail-closed Linux confinement and resource-control mechanism for a networked generation controller and networkless observations, without running Pi, an evaluator corpus, or candidate generation.",
+  "status": "open",
+  "depends_on": [
+    "AR-01"
+  ],
+  "areas": [
+    ".workflow/slices/AR-02A.json",
+    "docs/design/autoresearch-linux-confinement.md",
+    "src/domain.rs",
+    "src/main.rs",
+    "src/workflow/confinement.rs",
+    "src/workflow/mod.rs",
+    "src/workflow/shell.rs",
+    "tests/command_supervisor.rs",
+    "tests/fixtures/autoresearch/helpers/",
+    "tests/research_confinement.rs"
+  ],
+  "acceptance": [
+    "The daemon asks the systemd user manager to start a uniquely identified transient service with cgroup-v2 controls whose direct ExecStart is the single-threaded internal launcher. Inside that already-owned service, the launcher validates the canonical contract, clears the environment, closes all non-contract file descriptors, applies hard rlimits and no_new_privs, installs Landlock ABI 8 filesystem and scoped abstract-UNIX-socket and signal policy plus an architecture-pinned TSYNC seccomp-BPF policy, then directly execve's the subject; no restriction is expected to propagate through the independent systemd manager.",
+    "Preflight performs hostile operations rather than trusting binary presence or sysctls, pins the kernel, Landlock ABI, systemd, executable, architecture, and policy identities, and fails before candidate execution if any required denial or resource control is unsupported, ambiguous, silently ignored, or changed.",
+    "The controller policy permits unrestricted AF_INET and AF_INET6 egress required for provider access and makes no destination-address or provider-only allowlisting claim; localhost TCP and arbitrary reachable endpoints are an explicit residual risk. It otherwise permits only individually allowlisted executables and runtime data, a disposable HOME, and explicitly staged read-only provider credential files, while denying pathname and abstract UNIX service channels, daemon state, daemon socket and token, service bus, SSH agent, evaluator, corpus, holdout, install paths, ambient HOME and Git configuration, shared repository Git administration, unrelated procfs access, ptrace, foreign signals, namespace and mount mutation, kernel keyrings, BPF, performance events, and non-network IPC.",
+    "The observation policy denies socket and socketpair creation entirely, inherits no socket descriptor, has no network, and exposes only exact read-only subject and launcher inputs, fixed evaluator-owned pipes, and scratch and quarantine in a random mode-0700 subtree of a preflight-verified existing tmpfs; it exposes no corpus root, evaluator result path, daemon authority, or service channel. The design does not use failed systemd TemporaryFileSystem properties, and preflight proves tmpfs mount identity, Landlock visibility, and MemoryMax charging from the exact service cgroup.",
+    "Writable controller paths are limited to a standalone git clone created without hardlinks or a shared Git common directory, disposable HOME, bounded result storage, and private scratch; all executable files are individually allowlisted while runtime data roots are read-only.",
+    "Transient services use Type=exec, CollectMode=inactive-or-failed, KillMode=control-group, MemoryMax, MemorySwapMax=0, TasksMax, RuntimeMaxSec, LimitCPU, LimitNOFILE, LimitFSIZE, and CPU, memory, and task accounting; existing bounded output capture and cgroup-charged tmpfs enforce aggregate memory, scratch, artifact, and output ceilings.",
+    "Adversarial tests prove filesystem read and write denial, executable allowlisting, symlink and hardlink escape denial, seccomp denial of Landlock-unmediated metadata mutation and io_uring bypasses, daemon and UNIX-service denial, controller corpus denial, observation network denial, unrestricted controller AF_INET and AF_INET6 capability including a hostile localhost-TCP listener, descriptor closure, process and signal escape denial, cgroup migration denial, descendant cleanup, wall, CPU, memory, process, FD, file, scratch, artifact, and output ceilings, cancellation, and positive-ownership cleanup.",
+    "The host's installed bwrap and namespace sysctls are not accepted as confinement evidence: AppArmor currently makes the required user and network namespace operations fail, and there is no fallback to bwrap, ineffective systemd namespace properties, or the unsandboxed generic shell runner.",
+    "This Slice runs hostile fixture commands only and adds no evaluator score, corpus policy, Pi transport, controller prompt, candidate generation, or campaign launch call site."
+  ],
+  "must_ask_if": [
+    "Landlock ABI 8, seccomp-BPF, systemd-user transient services, cgroup-v2 CPU/memory/PID controllers, any required rlimit, or any hostile denial cannot be proved from the exact daemon service context.",
+    "The target architecture or policy identity changes, AppArmor or another host security policy must be changed, or a new sandbox dependency is required.",
+    "Provider authentication requires ambient HOME, a daemon authority channel, service bus, SSH agent, shared writable cache, unrestricted non-network IPC, or a path outside the explicit controller allowlist.",
+    "A campaign requires destination-restricted or provider-only IP egress, or localhost TCP must be treated as a denied secret-bearing service; V1 intentionally permits unrestricted AF_INET and AF_INET6 egress and needs a separately authorized authenticated proxy to narrow it.",
+    "Observation networking, privilege escalation, GPU access, or fallback to an unsandboxed runner is requested."
+  ],
+  "verify": [
+    "cargo test workflow::confinement::tests -- --list | grep -Eq ': test$' && cargo test workflow::confinement::tests -- --test-threads=1",
+    "cargo test --test command_supervisor research_confinement -- --list | grep -Eq ': test$' && cargo test --test command_supervisor research_confinement -- --test-threads=1",
+    "cargo test --test research_confinement -- --test-threads=1",
+    "cargo fmt --all -- --check"
+  ],
+  "verify_profile": "full",
+  "verify_timeout_seconds": 3600
+}

@@ -1,0 +1,51 @@
+{
+  "id": "AR-05",
+  "title": "Run one sealed holdout and create an operator-only proposal",
+  "goal": "Consume one globally reserved sealed-holdout evaluation set only after development Better, then create at most one durably linked ordinary append-only follow-up proposal that cannot be auto-accepted, spoofed, or directly apply a trial commit.",
+  "status": "open",
+  "depends_on": [
+    "AR-04"
+  ],
+  "areas": [
+    ".workflow/slices/AR-05.json",
+    "docs/design/autoresearch-campaigns.md",
+    "docs/workflow-invariants.md",
+    "src/artifact.rs",
+    "src/domain.rs",
+    "src/state.rs",
+    "src/workflow/confinement.rs",
+    "src/workflow/evaluator.rs",
+    "src/workflow/events.rs",
+    "src/workflow/frontier.rs",
+    "src/workflow/manager.rs",
+    "src/workflow/research.rs",
+    "tests/daemon/mod.rs",
+    "tests/daemon/research.rs",
+    "tests/fixtures/state/research-unknown-events-v1.sql"
+  ],
+  "acceptance": [
+    "Only complete development Better evidence with every correctness and safety floor satisfied may reserve the one V1 evaluation set for an exact sealed holdout manifest; globally means the evaluator atomically acquires the manifest-keyed one-use lease in its trusted append-only owner ledger outside all daemon homes before launch, then StateStore binds that lease identity transactionally, so deleting or replacing KHAZAD_HOME cannot permit reuse.",
+    "The holdout manifest, evaluator, environment, comparator, baseline and candidate subjects, seeds, repeats, and schedule freeze before reservation; baseline and candidate samples remain separate one-process observation actions with reservation-before-launch and restart certainty.",
+    "Started, failed-start-after-exec, and StartUnknown holdout work conservatively spend the manifest use; StartUnknown blocks, and no failure, cancellation, restart, or operator action can reset or reuse that manifest.",
+    "Holdout subject stdout, stderr, filenames, scratch, per-case output and result, timing, resource details, and their hashes never reach durable events, public artifacts, logs, projections, worker prompts, or proposal evidence; only sealed measurement rows, integrity hashes, use accounting, and a coarse comparator verdict leave quarantine.",
+    "Only a complete holdout Better verdict with all fixed safety floors atomically creates one typed recommendation, consumes it, creates one pending ordinary add_followup_slice proposal with append_only apply mode, and sets its immutable foreign-key research_recommendation_id and operator-only policy.",
+    "The ordinary proposal contains a complete independently valid Slice draft, exact candidate, diff, and comparison evidence references, bounded deadline, and equivalence acceptance; it grants no authority to cherry-pick or reuse the quarantined trial commit.",
+    "Generic and public proposal APIs cannot forge, omit, alter, or clear research provenance; StateStore rejects auto-accept independently of Frontier, and Frontier classifies research-linked proposals operator-only at off, shadow, promote, and run autonomy.",
+    "No holdout result or operator decision directly merges, cherry-picks, publishes, installs, deploys, mutates services, restarts the daemon, or changes the authorizing Slice."
+  ],
+  "must_ask_if": [
+    "A second use of a holdout manifest, holdout diagnostic disclosure, automatic acceptance, direct trial application, or trial-commit reuse is requested.",
+    "Recommendation consumption, proposal creation, provenance linkage, and operator-only policy cannot commit atomically.",
+    "The ordinary follow-up draft cannot independently satisfy current Slice schema, area, verification, and authority requirements."
+  ],
+  "verify": [
+    "cargo test workflow::research::tests::promotion -- --list | grep -Eq ': test$' && cargo test workflow::research::tests::promotion --quiet",
+    "cargo test workflow::frontier::tests::research_promotion -- --list | grep -Eq ': test$' && cargo test workflow::frontier::tests::research_promotion --quiet",
+    "cargo test state::tests::research_proposal_auto_accept_guard -- --list | grep -Eq ': test$' && cargo test state::tests::research_proposal_auto_accept_guard --quiet",
+    "cargo test --test daemon_integration research_holdout_restart -- --list | grep -Eq ': test$' && cargo test --test daemon_integration research_holdout_restart --quiet",
+    "cargo test --test daemon_integration research_holdout_quarantine -- --list | grep -Eq ': test$' && cargo test --test daemon_integration research_holdout_quarantine --quiet",
+    "cargo test --test daemon_integration research_promotion -- --list | grep -Eq ': test$' && cargo test --test daemon_integration research_promotion --quiet"
+  ],
+  "verify_profile": "full",
+  "verify_timeout_seconds": 3600
+}

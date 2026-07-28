@@ -1,0 +1,62 @@
+{
+  "id": "AR-07",
+  "title": "Prove and document finite Autoresearch V1 end to end",
+  "goal": "Document, package, and attest complete deterministic adversarial coverage plus one isolated operator-approved live campaign whose only successful output is a pending ordinary recommendation proposal.",
+  "status": "open",
+  "depends_on": [
+    "AR-06"
+  ],
+  "areas": [
+    ".workflow/slices/AR-07.json",
+    ".github/workflows/ci.yml",
+    "README.md",
+    "docs/design/autoresearch-campaigns.md",
+    "docs/design/evidence/autoresearch-v1-dogfood.md",
+    "docs/design/autoresearch-linux-confinement.md",
+    "docs/workflow-invariants.md",
+    "scripts/proof-autoresearch-v1",
+    "skills/khazad-doom/EXPERIMENTS.md",
+    "skills/khazad-doom/OPERATIONS.md",
+    "skills/khazad-doom/RUNS.md",
+    "skills/khazad-doom/SKILL.md",
+    "skills/khazad-doom/SLICES.md",
+    "tests/daemon/mod.rs",
+    "tests/daemon/research.rs",
+    "tests/fixtures/autoresearch/",
+    "tests/fixtures/autoresearch-corpus-v1.json",
+    "tests/fixtures/contracts/generate",
+    "tests/skill-contract.test.mjs"
+  ],
+  "acceptance": [
+    "Documentation records exact Slice-plus-decision authority, proposal-first admission, quiescent checkpoint identity, fresh decision and absolute deadlines, one candidate and depth one, distinct networked-controller and networkless-observation confinement, per-observation restart rules, immutable budgets, global holdout-use policy, quarantine, and recommendation-only promotion.",
+    "The exact daemon service context passes all hostile controller and observation confinement, cgroup and rlimit, descriptor, process, IPC, filesystem, network, service, corpus, holdout-output, and cleanup tests with no fallback.",
+    "Deterministic contract, migration, crash-boundary, launch-certainty, deadline, cancellation, candidate-validation, evaluator, provenance, auto-accept-denial, holdout-exfiltration, and no-integration or publication matrices pass, and portable deterministic checks plus explicit unsupported-host fail-closed behavior run in CI without claiming target-host confinement proof.",
+    "One isolated live campaign uses a disposable daemon home, socket, state database, repository clone, a freshly minted never-used external sealed-holdout manifest plus its evaluator-owner global lease ledger outside that daemon home, calibrated comparator, safe operator-approved authorizing Slice, exact accepted grant, one controller launch, one candidate, depth one, fixed observations, and hard positive finite budgets.",
+    "The live proof pins the AR-06 implementation commit, records exact public-input and sealed integrity/use-accounting hashes plus negative install, service, restart, merge, publication, and trial-branch checks without recording holdout filenames, content, per-case details, or their hashes, and never touches the installed binary, user service, live daemon, shared Git administration, or spent holdout manifest.",
+    "A successful proof creates only one pending ordinary append-only add_followup_slice proposal requiring a fresh operator decision and bounded deadline; it does not execute that proposal or reuse the trial commit.",
+    "scripts/proof-autoresearch-v1 --self-test is deterministic, uses only the candidate executable and an isolated disposable KHAZAD_HOME, and is safe for worker verification; the live --run mode is explicit, operator-approved, and never invoked unconditionally by a verification profile.",
+    "Independent authority, confinement-security, persistence and restart, and release reviews report no blocker at the exact candidate SHA, and the dogfood evidence document records their immutable references."
+  ],
+  "must_ask_if": [
+    "No calibrated metric, safe target, external sealed corpus, unspent holdout manifest, proven confinement capability, or exact operator authorization is available.",
+    "The live proof would touch the installed daemon, user service, live state or socket, shared repository Git administration, trial integration, publication, install, deployment, restart, or holdout diagnostics.",
+    "Any independent exact-SHA review has a blocker, or PREAUTO-STAB-01 would be rewritten or represented as daemon-closed."
+  ],
+  "verify": [
+    "cargo fmt --all -- --check",
+    "cargo test --all-targets --all-features",
+    "cargo clippy --all-targets --all-features -- -D warnings",
+    "tests/fixtures/contracts/generate --check",
+    "tests/fixtures/autoresearch/generate --check",
+    "npm run check:extension",
+    "npm test",
+    "tmp=$(mktemp -d); cleanup() { KHAZAD_HOME=$tmp cargo run --quiet -- daemon stop >/dev/null 2>&1 || true; rm -rf -- $tmp; }; trap cleanup EXIT INT TERM; KHAZAD_HOME=$tmp cargo run --quiet -- slices validate --repo .",
+    "scripts/validate-workflow-areas .",
+    "bash -n scripts/install.sh scripts/package.sh scripts/proof-autoresearch-v1 tests/fixtures/contracts/generate tests/fixtures/autoresearch/generate",
+    "tmp=$(mktemp -d); cleanup() { KHAZAD_HOME=$tmp cargo run --quiet -- daemon stop >/dev/null 2>&1 || true; rm -rf -- $tmp; }; trap cleanup EXIT INT TERM; KHAZAD_HOME=$tmp scripts/proof-autoresearch-v1 --self-test",
+    "scripts/package.sh",
+    "git diff --check"
+  ],
+  "verify_profile": "full",
+  "verify_timeout_seconds": 7200
+}
