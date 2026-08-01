@@ -1,0 +1,66 @@
+{
+  "id": "PI-ESC-01",
+  "title": "Exact Pi-session escalation bridge",
+  "goal": "Automatically route daemon terminal and attention notifications to the exact Pi session that originated a run and trigger a non-focusing agent turn through a bounded session-scoped local bridge, while preserving daemon authority and legacy Herdr origin targets.",
+  "depends_on": [
+    "HERDR-07"
+  ],
+  "areas": [
+    ".workflow/slices/PI-ESC-01.json",
+    "README.md",
+    "docs/design/evidence/pi-session-escalation-2026-08-01.md",
+    "docs/workflow-invariants.md",
+    "extensions/khazad-monitor/",
+    "skills/khazad-doom/RUNS.md",
+    "src/artifact.rs",
+    "src/cli.rs",
+    "src/domain.rs",
+    "src/workflow/attention.rs",
+    "src/workflow/cockpit.rs",
+    "src/workflow/events.rs",
+    "src/workflow/manager.rs",
+    "src/workflow/mod.rs",
+    "src/workflow/origin.rs",
+    "tests/daemon_integration.rs",
+    "tests/skill-contract.test.mjs"
+  ],
+  "acceptance": [
+    "For every package-loaded Pi session with ctx.mode === tui, the monitor extension uses only ctx.sessionManager.getSessionId() as exact routing identity. Under one 32-byte random master key stored at ~/.khazad-doom/pi-origin/secret-v1, the capability is lowercase-hex HMAC-SHA256(master_key, UTF8(\"khazad-doom/pi-origin/capability-v1\") || [0x00] || UTF8(session_id)); the leaf directory is owner-only mode 0700, the regular no-follow key file is owner-only mode 0600, and invalid owner/type/mode/length fails closed. The master key and capabilities never enter Pi session entries, custom-message content/details, logs, events, or documentation output. A reload or cross-process resume of the same session derives the same endpoint and capability; a fork or new session id derives a different pair.",
+    "The extension listens beneath /run/user/<euid>/khazad-doom/pi-sessions when that runtime root is an owner-only non-symlink directory, otherwise beneath /tmp/khazad-doom-<euid>/pi-sessions. The socket filename is the first 32 lowercase hexadecimal characters of SHA-256(UTF8(session_id)), followed by .sock. Every extension-owned directory is no-follow, owned by the effective uid, and mode 0700; the socket is owned by that uid and mode 0600. The generated absolute socket path is at most 100 UTF-8 bytes. EADDRINUSE is probed with a bounded connect: a live owner makes the new bridge fail closed, while only an owned stale socket in the canonical private root may be unlinked and rebound once. The implementation documents honestly that same-UID processes share the per-user trust boundary.",
+    "Session lifecycle is generation-fenced and serialized. Before handling a session_start replacement, the extension retires the prior generation, stops accepting, destroys open clients, closes and unlinks only its owned socket, and then installs the new generation. Every connection rechecks its captured generation and exact session id immediately before invoking Pi. Shutdown is idempotent. An explicit non-managed KHAZAD_ORIGIN_NOTIFICATION_TARGET is preserved; an inherited pi+unix-v1 managed target is never reused by a different Pi process; explicit --origin-notification-target remains the CLI precedence winner. The extension sets and clears its managed target plus an internal owner marker only while it still owns those exact environment values.",
+    "Run admission recognizes exactly pi+unix-v1:<64-lowercase-hex-capability>:<absolute-socket-path>. The complete UTF-8 target is at most 256 bytes; the path is at most 100 bytes, contains no NUL, CR, LF, other ASCII control byte, dot, or dot-dot component, and must match the canonical private runtime root plus a 32-lowercase-hex .sock filename. Valid managed targets persist target_kind=pi_session, delivery_adapter=pi_extension, and delivery_surface=unix_socket_v1. Malformed managed-prefix input rejects run start without echoing the capability and is never reinterpreted as legacy Herdr. Managed origin.json artifacts are atomically mode 0600. Plain existing targets remain target_kind=opaque with herdr/agent_send delivery and require no migration.",
+    "The unix_socket_v1 request is exactly one UTF-8 NDJSON object and no unknown fields: {schema_version:1, capability, run_id, notification_kind, notification_state, delivery_key}. notification_kind is exactly terminal, worker_question_pending, or replan_decision_pending; terminal state is exactly completed, blocked, failed, or cancelled and attention state is exactly pending. run_id matches ^kd-[A-Za-z0-9._-]{1,124}$; delivery_key is 1..512 printable ASCII bytes excluding controls. The request, including one final LF, is at most 4096 bytes. The client writes one frame, calls shutdown(Write), and reads one ACK to EOF; the server waits for EOF and rejects missing/further LF, CR, NUL, invalid UTF-8, extra bytes after the LF, a second frame, invalid types/values, or excess bytes before any Pi call.",
+    "The only successful ACK is one final-LF UTF-8 object with no unknown fields: {schema_version:1, run_id, notification_kind, delivery_key, status}, where status is accepted or duplicate and all identity fields exactly match the request; it is at most 1024 bytes and must end at EOF. Rust records delivery success only after validating that ACK. The client uses the existing libc dependency for a Linux nonblocking AF_UNIX socket plus poll/getsockopt SO_ERROR with a 500ms connect deadline, then Rust standard UnixStream read/write timeouts of 2000ms. The Node listener allows at most 8 open clients with backlog 8 and enforces a 2000ms first-byte/whole-request/ACK-close deadline. Timeout, unavailable or replaced endpoint, invalid ownership/type/mode, malformed ACK, and oversized input are typed non-fatal delivery failures.",
+    "The listener authenticates capability bytes with crypto.timingSafeEqual after exact lowercase-hex decoding, serializes authenticated delivery handling, and rejects malformed, duplicate-framing, unknown-kind, arbitrary-field, unauthenticated, stale-generation, stalled, and oversized input without invoking Pi. Dedupe identity is the tuple (schema_version, run_id, notification_kind, delivery_key), not delivery_key alone. Startup scans ctx.sessionManager.getBranch() and reconstructs at most 100000 active-branch entries where entry.type === custom_message, entry.customType === khazad-doom-origin-v1, and entry.details satisfies the exact v1 tuple schema; exceeding the bound or encountering an invalid matching entry fails the bridge closed. Immediately before sendMessage it atomically rechecks persisted/current/in-flight IDs. A duplicate returns duplicate without another message or turn. After sendMessage returns without throwing, its persisted custom_message details are the committed dedupe mark; only then may accepted be returned.",
+    "For a fresh accepted delivery, the extension calls pi.sendMessage with a displayed khazad-doom custom message and exactly {triggerTurn:true, deliverAs:steer}. The LLM-visible content is a fixed renderer over only the validated run_id, notification kind, and allowlisted state; it embeds no worker text, feed summary, payload, path, capability, delivery key, or sender-provided command. It says daemon state is authoritative and directs Pi to inspect that run through the fixed khazad-doom status surface and handle the terminal or attention outcome immediately. It never answers a question, decides a replan, resumes, merges, pushes, publishes, or treats delivery as workflow evidence.",
+    "One deep origin-delivery module owns managed-target parsing, adapter dispatch, compact-envelope construction, AF_UNIX transport, strict ACK validation, bounds, redaction, and adapter result typing. Terminal and attention callers pass the existing durable transition or concrete attention key and record the actual adapter/surface. Managed delivery failure remains warning-level visibility evidence and cannot change run, question, proposal, verification, merge, publication, handoff, or final-SHA truth. Runs without an origin, non-TUI/headless Pi modes, and the existing interrupted-run exclusion preserve current behavior; offline delayed replay remains explicitly out of scope.",
+    "Legacy opaque targets continue only through inert herdr agent send. No automatic origin capture or delivery path calls Herdr focus, workspace focus, pane focus, pane run, send-keys, or Enter injection. Multiple concurrent Pi sessions in one repository route only by independent exact session ids, private endpoints, and capabilities, never by cwd, repository, agent name, pane label, pane id, terminal id, or focused workspace. Behavioral fake-adapter tests, rather than a text-only source scan, prove the automatic path invokes no Herdr or focus operation.",
+    "Rust and Node tests cover exact managed-target parsing and redacted fail-closed errors; owner/mode/symlink/path/endpoint checks; stable reload and distinct fork identity; inherited versus explicit environment precedence; lifecycle generation races; live/stale socket collision; framing, byte limits, authentication, timeouts, stalled/excess clients, endpoint replacement, strict ACKs, and hostile extra fields; cross-run key collisions and concurrent duplicate suppression; persisted post-reload dedupe; fixed prompt rendering under hostile daemon text; exact sendMessage options; actual adapter records/events and non-fatal failures; legacy question/replan/terminal compatibility; no-origin/headless/no-focus behavior; shutdown cleanup; managed origin artifact mode; and one daemon-terminal transition through a live fake Pi bridge. The new evidence document fixes the protocol and trust boundary, and operator docs supersede inert-only behavior only for managed Pi-session targets."
+  ],
+  "must_ask_if": [
+    "Any new dependency or Cargo.toml, Cargo.lock, or package dependency change appears necessary; Linux nonblocking connect is authorized only through the already-declared libc crate and the rest uses Rust std or Node built-ins.",
+    "The implementation cannot bind ctx.sessionManager.getSessionId() exactly or would fall back to cwd, repository, agent name, pane label, pane id, terminal id, session file guessing, or focused workspace.",
+    "The master key, capability, managed target, or socket must be stored with weaker permissions, logged, inserted into Pi context/session entries, returned in errors, or exposed outside the local per-user daemon/run-artifact/origin-session boundary.",
+    "The implementation would replace or auto-submit through legacy herdr agent send, use pane run or synthesized Enter, or focus any pane, tab, workspace, or agent.",
+    "The bridge would listen on TCP or a non-local transport, use a socket outside the two canonical private roots, accept more or slower clients than the fixed bounds, or weaken capability authentication, generation fencing, framing, or ACK validation.",
+    "The receiving extension would embed unconstrained daemon/worker/feed text, execute sender-provided commands, auto-answer questions, auto-decide replans, auto-resume runs, merge, push, publish, or otherwise gain workflow authority.",
+    "Delivery success or failure would affect daemon run, question, replan, verification, merge, publication, handoff, or final-SHA truth, or terminal/attention detection would move into Pi or Herdr.",
+    "Offline delayed replay, interrupted-run notification, cross-host delivery, cross-user delivery, or a durable notification queue beyond existing record/dedupe semantics appears necessary.",
+    "The existing opaque Herdr origin artifact, terminal notification, worker-question notification, or replan notification compatibility cannot be preserved without migration or semantic breakage.",
+    "The implementation cannot guarantee a fork gets a distinct capability/endpoint, a same-session reload gets the stable pair, or a replacement connection is fenced before sendMessage.",
+    "Implementation requires modifying an AR-* Slice, resuming the failed AR-00 run, or changing Autoresearch campaign authority rather than remaining an independent maintenance Slice."
+  ],
+  "verify_profile": "full",
+  "verify": [
+    "khazad-doom slices validate --repo .",
+    "node --check extensions/khazad-monitor/index.js",
+    "node --test extensions/khazad-monitor/index.test.mjs",
+    "bash -lc 'cargo test pi_session_origin -- --list | grep -Eq \": test$\" && cargo test pi_session_origin --quiet'",
+    "bash -lc 'cargo test origin_notification -- --list | grep -Eq \": test$\" && cargo test origin_notification --quiet'",
+    "bash -lc 'cargo test terminal_notification -- --list | grep -Eq \": test$\" && cargo test terminal_notification --quiet'",
+    "bash -lc 'cargo test attention_notification -- --list | grep -Eq \": test$\" && cargo test attention_notification --quiet'",
+    "bash -lc 'cargo test --test daemon_integration pi_session_origin -- --list | grep -Eq \": test$\" && cargo test --test daemon_integration pi_session_origin --quiet'",
+    "node --test tests/skill-contract.test.mjs"
+  ],
+  "verify_timeout_seconds": 1200
+}
